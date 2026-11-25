@@ -1,0 +1,10 @@
+# ByteTrack tuned for a laptop webcam watching people and small hand-held objects.
+# The detector passes boxes down to KEEP_CONF (0.10) so ByteTrack's second-stage
+# (low-score) association can keep a bottle's track alive while a hand covers it.
+tracker_type: bytetrack
+track_high_thresh: 0.25   # first-stage matching
+track_low_thresh: 0.10    # second-stage matching with weak detections (occlusion / blur)
+new_track_thresh: 0.25    # a new track needs a reasonably confident box
+track_buffer: 45          # ~3-4 s at 10-15 FPS before a lost track is dropped
+match_thresh: 0.8
+fuse_score: true

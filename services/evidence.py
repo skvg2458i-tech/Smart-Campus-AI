@@ -79,20 +79,34 @@ class EvidenceRecorder:
                 self._finalise(p)
 
     def capture(self, incident_id: str, snapshot: np.ndarray, raw_frame: np.ndarray, metadata: dict,
-                fps: float, on_clip_done=None) -> dict:
+                fps: float, on_clip_done=None, person_img: np.ndarray | None = None,
+                object_img: np.ndarray | None = None) -> dict:
+        """Save full annotated frame, raw frame, person photo, object photo and metadata now;
+        the clip is finalised once the post-event frames have arrived."""
         folder = self.root / incident_id
         folder.mkdir(parents=True, exist_ok=True)
+        q = [cv2.IMWRITE_JPEG_QUALITY, self.cfg.jpeg_quality]
         snap_path = folder / "snapshot.jpg"
-        cv2.imwrite(str(snap_path), snapshot, [cv2.IMWRITE_JPEG_QUALITY, self.cfg.jpeg_quality])
-        cv2.imwrite(str(folder / "frame_raw.jpg"), raw_frame, [cv2.IMWRITE_JPEG_QUALITY, self.cfg.jpeg_quality])
+        cv2.imwrite(str(snap_path), snapshot, q)
+        frame_path = folder / "frame_raw.jpg"
+        cv2.imwrite(str(frame_path), raw_frame, q)
+        out = {"screenshot_path": str(snap_path), "frame_path": str(frame_path),
+               "person_photo_path": None, "object_photo_path": None}
+        if person_img is not None and person_img.size:
+            cv2.imwrite(str(folder / "person.jpg"), person_img, q)
+            out["person_photo_path"] = str(folder / "person.jpg")
+        if object_img is not None and object_img.size:
+            cv2.imwrite(str(folder / "object.jpg"), object_img, q)
+            out["object_photo_path"] = str(folder / "object.jpg")
         meta_path = folder / "metadata.json"
         meta_path.write_text(json.dumps(metadata, indent=2, default=str), encoding="utf-8")
         fps = max(2.0, fps)
         self.pending.append(_PendingClip(incident_id, folder, list(self.buffer),
                                          int(fps * self.cfg.post_seconds), fps, on_clip_done))
-        log.info("Evidence snapshot saved for %s", incident_id)
-        return {"screenshot_path": str(snap_path), "metadata_path": str(meta_path),
-                "clip_path": str(folder / "clip.mp4")}
+        log.info("Evidence saved for %s (person photo: %s, object photo: %s)", incident_id,
+                 bool(out["person_photo_path"]), bool(out["object_photo_path"]))
+        out.update({"metadata_path": str(meta_path), "clip_path": str(folder / "clip.mp4")})
+        return out
 
     def _finalise(self, p: _PendingClip) -> None:
         def work():

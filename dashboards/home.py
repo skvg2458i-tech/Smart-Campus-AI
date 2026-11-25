@@ -16,8 +16,10 @@ st.write("")
 theme.section("How it works")
 cols = st.columns(4)
 steps = [
-    ("1 · Detect", "Pretrained YOLO finds people and supported waste objects (bottles, cups) in live webcam frames."),
-    ("2 · Track", "ByteTrack gives each box a temporary, anonymous ID so movement can be followed across frames."),
+    ("1 · Detect", "YOLO-World (open-vocabulary) or standard YOLO finds people, waste by material, everyday "
+                   "objects and dustbins. Objects it cannot name confidently are shown as UNKNOWN, never as waste."),
+    ("2 · Track", "ByteTrack gives each object a temporary, anonymous ID (P-, W-, O-, B-, U-) to follow it "
+                  "across frames."),
     ("3 · Analyse", "A temporal rule baseline flags objects that were carried, then dropped and left on the ground."),
     ("4 · Verify", "Evidence is saved locally. Only an administrator can confirm an incident and issue a demo fine."),
 ]

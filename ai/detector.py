@@ -1,49 +1,87 @@
-"""Real YOLO detection + ByteTrack tracking.
+"""Real YOLO / YOLO-World detection + ByteTrack tracking + waste classification.
 
-* People come from a pretrained COCO model (class 0 "person").
-* Waste comes from either
-    - a custom-trained waste model (``models/waste_custom.pt``) when present, or
-    - the COCO model, restricted to the few COCO classes that are genuine
-      waste candidates (bottle, cup - see ``config.COCO_WASTE_CLASSES``).
-  COCO has no class for paper, wrappers or generic litter, so those are NOT
-  detected until custom weights are trained with ``training/train.py``.
+Modes (config.DETECTOR_MODES; chosen in Admin Console > Settings)
+-----------------------------------------------------------------
+* ``coco``   - YOLO11n, 80 COCO classes. Only classes listed in ai/taxonomy.yaml (``coco:``)
+               are used. COCO has NO paper / cardboard / wrapper / can / peel / dustbin class.
+* ``world``  - YOLOv8s-worldv2 open-vocabulary detector prompted with every prompt in
+               ai/taxonomy.yaml (+ generic "object" prompts). One model detects people, waste,
+               ordinary objects and dustbins. The vocabulary-baked model is cached in models/cache/.
+* ``custom`` - YOLO11n for people + custom-trained waste weights (models/waste_custom.pt).
 
-Tracking uses Ultralytics' built-in ByteTrack (``tracker="bytetrack.yaml"``,
-``persist=True``) so every box gets a temporary numeric track ID. Track IDs are
-anonymous and reset when the tracker is reset - they never identify a person.
+Why open-vocabulary needs care: at low confidence YOLO-World will happily put a wrong name on
+an object (in testing it called white headphones "drink can" at 0.26). So:
+  * a track gets a NAME only once its accumulated best label reaches that kind's threshold;
+  * weaker but persistent objects are shown as UNKNOWN OBJECT (never waste);
+  * labels are voted per track (sum of confidences) so they don't flicker between names.
+
+Tracking IDs are anonymous ByteTrack numbers shown as P-001 (person), W-001 (waste-type
+object), O-001 (ordinary object), B-001 (dustbin), U-001 (unknown). They identify nobody.
 """
 from __future__ import annotations
 
+import hashlib
+import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from config import COCO_PERSON_ID, COCO_WASTE_CLASSES, ModelConfig, settings
+from ai.taxonomy import DISPLAY, Entry, Taxonomy, load_taxonomy, waste_status
+from config import DETECTOR_MODES, ID_PREFIX, MODELS_DIR, ModelConfig, settings
 from services.logger import get_logger
 
 log = get_logger("detector")
 
+class ModelUnavailable(RuntimeError):
+    """Raised when the selected mode's weights are missing (with instructions)."""
+
 
 @dataclass
 class Detection:
-    category: str            # "person" or "waste"
-    label: str               # e.g. "person", "plastic_bottle", "wrapper"
+    category: str            # kind: "person" | "waste" | "item" | "bin" | "unknown"
+    label: str               # object name, e.g. "plastic bottle", "book", "unknown object"
     conf: float
     bbox: tuple[float, float, float, float]  # x1, y1, x2, y2 (pixels)
     track_id: int | None = None
-    source: str = "coco"     # "coco" or "custom"
+    source: str = "coco"     # "coco" | "world" | "custom"
+    ref: str | None = None   # display ID, e.g. "P-001" / "W-002" (None when not tracked)
+    material: str = ""       # PLASTIC_WASTE ... NON_WASTE | DUSTBIN | PERSON | UNKNOWN
+    raw_label: str = ""      # what the model output for this box this frame (prompt / class)
+
+    def __post_init__(self):
+        if not self.material:
+            self.material = {"person": "PERSON", "waste": "OTHER_WASTE", "item": "NON_WASTE",
+                             "bin": "DUSTBIN", "unknown": "UNKNOWN"}.get(self.category, "UNKNOWN")
 
     @property
     def center(self) -> tuple[float, float]:
         x1, y1, x2, y2 = self.bbox
         return (x1 + x2) / 2.0, (y1 + y2) / 2.0
 
+    @property
+    def name(self) -> str:
+        """Display ID if tracked, else '#<track>' / '-'."""
+        if self.ref:
+            return self.ref
+        return f"#{self.track_id}" if self.track_id is not None else "-"
+
+    @property
+    def category_display(self) -> str:
+        return DISPLAY.get(self.material, self.material)
+
+    @property
+    def waste_status(self) -> str:
+        return waste_status(self.material)
+
     def to_dict(self) -> dict:
         return {
-            "category": self.category, "label": self.label, "conf": round(self.conf, 3),
-            "bbox": [round(v, 1) for v in self.bbox], "track_id": self.track_id, "source": self.source,
+            "category": self.category, "label": self.label, "material": self.material,
+            "category_display": self.category_display, "waste_status": self.waste_status,
+            "conf": round(self.conf, 3), "bbox": [round(v, 1) for v in self.bbox], "track_id": self.track_id,
+            "ref": self.ref, "source": self.source, "raw_label": self.raw_label,
         }
 
 
@@ -52,59 +90,201 @@ class FrameResult:
     detections: list[Detection] = field(default_factory=list)
     inference_ms: float = 0.0
 
-    @property
-    def persons(self) -> list[Detection]:
-        return [d for d in self.detections if d.category == "person"]
+    def _kind(self, k):
+        return [d for d in self.detections if d.category == k]
 
     @property
-    def waste(self) -> list[Detection]:
-        return [d for d in self.detections if d.category == "waste"]
+    def persons(self):
+        return self._kind("person")
+
+    @property
+    def waste(self):
+        return self._kind("waste")
+
+    @property
+    def items(self):
+        return self._kind("item")
+
+    @property
+    def bins(self):
+        return self._kind("bin")
+
+    @property
+    def unknown(self):
+        return self._kind("unknown")
+
+
+# ------------------------------------------------------------------ model cache
+_MODEL_CACHE: dict[str, object] = {}
+_CACHE_LOCK = threading.Lock()
+
+
+def _load_yolo(path: str):
+    from ultralytics import YOLO
+    with _CACHE_LOCK:
+        if path not in _MODEL_CACHE:
+            log.info("Loading model %s", path)
+            _MODEL_CACHE[path] = YOLO(path)
+        return _MODEL_CACHE[path]
+
+
+def _load_world(weights: str, prompts: list[str]):
+    """YOLO-World with the vocabulary baked in. The first time, CLIP encodes the prompts
+    (slow); the result is saved to models/cache/ so later starts skip CLIP entirely."""
+    from ultralytics import YOLO, YOLOWorld
+    vocab_hash = hashlib.sha1(("\n".join(prompts) + Path(weights).name).encode()).hexdigest()[:12]
+    cached = MODELS_DIR / "cache" / f"world_{vocab_hash}.pt"
+    key = str(cached)
+    with _CACHE_LOCK:
+        if key in _MODEL_CACHE:
+            return _MODEL_CACHE[key]
+        if cached.exists():
+            log.info("Loading cached YOLO-World vocabulary model %s", cached.name)
+            m = YOLO(str(cached))
+            if list(m.names.values()) != prompts:     # defensive: stale cache
+                cached.unlink()
+                m = None
+        else:
+            m = None
+        if m is None:
+            if not Path(weights).exists():
+                log.info("YOLO-World weights not found locally; Ultralytics will download %s", Path(weights).name)
+            m = YOLOWorld(weights)
+            t0 = time.time()
+            m.set_classes(prompts)
+            log.info("YOLO-World vocabulary of %d prompts encoded in %.1fs", len(prompts), time.time() - t0)
+            cached.parent.mkdir(parents=True, exist_ok=True)
+            m.save(str(cached))
+        _MODEL_CACHE[key] = m
+        return m
+
+
+class _TrackLabels:
+    """Per-track label voting: sum of confidences per entry + best single confidence."""
+
+    def __init__(self):
+        self.votes: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        self.best: dict[int, dict[str, float]] = defaultdict(lambda: defaultdict(float))
+        self.entries: dict[str, Entry] = {}
+
+    def add(self, tid: int, entry: Entry | None, conf: float) -> None:
+        key = entry.name if entry else "__unknown__"
+        if entry:
+            self.entries[key] = entry
+        self.votes[tid][key] += conf
+        self.best[tid][key] = max(self.best[tid][key], conf)
+
+    def decide(self, tid: int) -> tuple[Entry | None, float]:
+        named = {k: v for k, v in self.votes[tid].items() if k != "__unknown__"}
+        if not named:
+            return None, 0.0
+        k = max(named, key=named.get)
+        return self.entries[k], self.best[tid][k]
+
+    def clear(self):
+        self.votes.clear()
+        self.best.clear()
 
 
 class Detector:
-    """Wraps one or two YOLO models with ByteTrack tracking."""
-
-    def __init__(self, cfg: ModelConfig | None = None):
-        from ultralytics import YOLO  # heavy import kept local
-
+    def __init__(self, cfg: ModelConfig | None = None, mode: str | None = None, taxonomy: Taxonomy | None = None):
         self.cfg = cfg or settings.model
-        log.info("Loading person model %s", self.cfg.person_model)
-        self.person_model = YOLO(self.cfg.person_model)
-        self.waste_model = None
-        self.waste_names: dict[int, str] = {}
-        custom = Path(self.cfg.custom_waste_model)
-        if custom.exists():
-            log.info("Loading CUSTOM waste model %s", custom)
-            self.waste_model = YOLO(str(custom))
-            self.waste_names = dict(self.waste_model.names)
-        self.mode = "custom" if self.waste_model is not None else "coco"
+        self.mode = mode or self.cfg.mode
+        if self.mode not in DETECTOR_MODES:
+            raise ValueError(f"unknown detector mode {self.mode!r}")
+        self.taxonomy = taxonomy or load_taxonomy()
+        self.thr = dict(self.cfg.thresholds[self.mode])
+        self.imgsz = self.cfg.imgsz[self.mode]
+        self.tracker = self.cfg.trackers[self.mode]
+        self.person_model = self.world_model = self.waste_model = None
+        self._world_owners: list[Entry | None] = []
+        self._coco_map: dict[int, Entry] = {}
+        self._custom_map: dict[int, Entry] = {}
+        t0 = time.time()
+        if self.mode == "world":
+            prompts, self._world_owners = self.taxonomy.world_vocab()
+            self.world_model = _load_world(self.cfg.world_model, prompts)
+        else:
+            self.person_model = _load_yolo(self.cfg.person_model)
+            self._coco_map = self.taxonomy.coco_map(self.person_model.names)
+            if self.mode == "custom":
+                custom = Path(self.cfg.custom_waste_model)
+                if not custom.exists():
+                    raise ModelUnavailable(
+                        f"Custom waste weights not found at {custom}. Train them with "
+                        "`python -m training.train --data datasets/waste/data.yaml` (see training/ANNOTATION_GUIDE.md) "
+                        "or switch to 'world' / 'coco' mode in Admin Console > Settings.")
+                self.waste_model = _load_yolo(str(custom))
+                self._custom_map = self.taxonomy.custom_map(self.waste_model.names)
+                # people still come from COCO; COCO waste classes are replaced by the custom model
+                self._coco_map = {k: e for k, e in self._coco_map.items() if e.kind != "waste"}
+        self.load_seconds = time.time() - t0
+        self._labels = _TrackLabels()
+        self._confirmed: set[int] = set()
+        self._refs: dict[tuple[str, int], str] = {}
+        self._counters: dict[str, int] = {}
+        self.last_latency_ms = 0.0
 
     # ------------------------------------------------------------------ info
-    def describe(self) -> dict:
+    @property
+    def model_name(self) -> str:
+        if self.mode == "world":
+            return Path(self.cfg.world_model).name + f" ({len(self._world_owners)} prompts)"
         if self.mode == "custom":
-            waste = sorted(set(self.waste_names.values()))
-        else:
-            waste = sorted(set(COCO_WASTE_CLASSES.values()))
-        return {
-            "person_model": self.cfg.person_model,
-            "waste_source": "custom weights" if self.mode == "custom" else "pretrained COCO (limited)",
-            "waste_classes": waste,
-            "tracker": "ByteTrack",
-            "device": self.cfg.device,
-        }
+            return f"{Path(self.cfg.person_model).name} + {Path(self.cfg.custom_waste_model).name}"
+        return Path(self.cfg.person_model).name
+
+    def vocabulary(self) -> list[Entry]:
+        """Taxonomy entries this mode can actually detect."""
+        if self.mode == "world":
+            return [e for e in self.taxonomy.enabled()]
+        ents = {e.name: e for e in self._coco_map.values()}
+        ents.update({e.name: e for e in self._custom_map.values()})
+        return list(ents.values())
+
+    def supports(self, entry_name: str) -> bool:
+        return any(e.name == entry_name for e in self.vocabulary())
+
+    def supported_classes(self) -> dict:
+        vocab = self.vocabulary()
+        by_cat = defaultdict(list)
+        for e in vocab:
+            by_cat[e.category].append(e.name)
+        missing = [e.name for e in self.taxonomy.enabled() if e not in vocab and e.name not in {v.name for v in vocab}]
+        return {"mode": self.mode, "model": self.model_name, "by_category": dict(by_cat),
+                "unknown_objects": self.mode == "world" and self.cfg.unknown_enabled,
+                "not_supported_in_this_mode": missing}
+
+    def describe(self) -> dict:
+        return {"mode": self.mode, "mode_description": DETECTOR_MODES[self.mode], "model": self.model_name,
+                "device": "GPU (CUDA)" if self.cfg.device != "cpu" else "CPU", "imgsz": self.imgsz,
+                "infer_every": self.cfg.infer_every, "tracker": "ByteTrack", "thresholds": self.thr,
+                "load_seconds": round(self.load_seconds, 1)}
 
     def reset_tracking(self) -> None:
-        """Clear ByteTrack state (e.g. when a new camera session starts)."""
-        for m in (self.person_model, self.waste_model):
+        """Clear ByteTrack state and display IDs (new camera session -> IDs restart at 001)."""
+        for m in (self.person_model, self.world_model, self.waste_model):
             if m is not None and getattr(m, "predictor", None) is not None:
                 m.predictor = None
+        self._labels.clear()
+        self._confirmed.clear()
+        self._refs.clear()
+        self._counters.clear()
+
+    def _ref_for(self, kind: str, tid: int) -> str:
+        key = (kind, tid)
+        if key not in self._refs:
+            prefix = ID_PREFIX[kind]
+            self._counters[prefix] = self._counters.get(prefix, 0) + 1
+            self._refs[key] = f"{prefix}-{self._counters[prefix]:03d}"
+        return self._refs[key]
 
     # ---------------------------------------------------------------- detect
-    def _run(self, model, frame, classes, conf, track: bool):
-        kwargs = dict(classes=classes, conf=conf, iou=self.cfg.iou, imgsz=self.cfg.imgsz,
-                      device=self.cfg.device, verbose=False)
+    def _run(self, model, frame, classes, conf, track: bool, agnostic: bool = False):
+        kwargs = dict(classes=classes, conf=conf, iou=self.cfg.iou, imgsz=self.imgsz, device=self.cfg.device,
+                      verbose=False, agnostic_nms=agnostic)
         if track:
-            return model.track(frame, persist=True, tracker=self.cfg.tracker, **kwargs)[0]
+            return model.track(frame, persist=True, tracker=self.tracker, **kwargs)[0]
         return model.predict(frame, **kwargs)[0]
 
     @staticmethod
@@ -118,25 +298,66 @@ class Detector:
         ids = b.id.cpu().numpy().astype(int) if b.id is not None else [None] * len(b)
         return list(zip(xyxy, confs, clss, ids))
 
+    def _accept(self, kind: str, conf: float, tid: int | None, track: bool) -> bool:
+        need = self.thr.get(kind, 1.01)
+        if not track or tid is None:
+            return conf >= need
+        if tid in self._confirmed:
+            keep = self.cfg.person_keep_conf if kind == "person" else self.cfg.keep_conf
+            return conf >= keep
+        if conf >= need:
+            self._confirmed.add(tid)
+            return True
+        return False
+
+    def _classify(self, entry: Entry | None, conf: float, tid: int | None, track: bool, frame_area: float,
+                  xyxy) -> tuple[Entry | None, str] | None:
+        """Decide (entry, kind) for one box; None = drop it."""
+        if track and tid is not None:
+            self._labels.add(tid, entry, conf)
+            best, best_conf = self._labels.decide(tid)
+            # a name is only used once that name itself has reached its kind's threshold on this track
+            if best is not None and best_conf >= self.thr.get(best.kind, 1.01):
+                return best, best.kind
+        elif entry is not None and conf >= self.thr.get(entry.kind, 1.01):
+            return entry, entry.kind
+        # not confidently nameable -> UNKNOWN OBJECT (world mode only, never a person)
+        if self.mode == "world" and self.cfg.unknown_enabled and (entry is None or entry.kind != "person"):
+            x1, y1, x2, y2 = xyxy
+            if (x2 - x1) * (y2 - y1) / frame_area >= self.cfg.unknown_min_area:
+                return None, "unknown"
+        return None
+
     def detect(self, frame: np.ndarray, track: bool = True) -> FrameResult:
         t0 = time.perf_counter()
         out: list[Detection] = []
-        coco_classes = [COCO_PERSON_ID]
-        if self.mode == "coco":
-            coco_classes += list(COCO_WASTE_CLASSES)
-        # A single confidence floor is passed to YOLO; per-category floors are applied below.
-        floor = min(self.cfg.person_conf, self.cfg.waste_conf)
-        res = self._run(self.person_model, frame, coco_classes, floor, track)
-        for xyxy, c, k, tid in self._boxes(res):
-            if k == COCO_PERSON_ID:
-                if c >= self.cfg.person_conf:
-                    out.append(Detection("person", "person", float(c), tuple(map(float, xyxy)), tid, "coco"))
-            elif k in COCO_WASTE_CLASSES and c >= self.cfg.waste_conf:
-                out.append(Detection("waste", COCO_WASTE_CLASSES[k], float(c), tuple(map(float, xyxy)), tid, "coco"))
-        if self.waste_model is not None:
-            res_w = self._run(self.waste_model, frame, None, self.cfg.waste_conf, track)
-            for xyxy, c, k, tid in self._boxes(res_w):
-                # offset custom track IDs so they never collide with COCO-model IDs
-                out.append(Detection("waste", self.waste_names.get(k, str(k)), float(c),
-                                     tuple(map(float, xyxy)), None if tid is None else 100000 + tid, "custom"))
-        return FrameResult(out, (time.perf_counter() - t0) * 1000)
+        h, w = frame.shape[:2]
+        area = float(h * w)
+        floor = min(self.cfg.keep_conf, self.thr.get("unknown", 1.0)) if track else \
+            min(v for v in self.thr.values())
+        if self.mode == "world":
+            res = self._run(self.world_model, frame, None, floor, track, agnostic=True)
+            boxes = [(xyxy, c, self._world_owners[k] if k < len(self._world_owners) else None, tid,
+                      self.world_model.names.get(k, str(k)), "world") for xyxy, c, k, tid in self._boxes(res)]
+        else:
+            res = self._run(self.person_model, frame, sorted(self._coco_map), floor, track)
+            boxes = [(xyxy, c, self._coco_map.get(k), tid, self.person_model.names.get(k, str(k)), "coco")
+                     for xyxy, c, k, tid in self._boxes(res)]
+            if self.waste_model is not None:
+                res_w = self._run(self.waste_model, frame, None, floor, track)
+                boxes += [(xyxy, c, self._custom_map.get(k), None if tid is None else 100000 + tid,
+                           self.waste_model.names.get(k, str(k)), "custom") for xyxy, c, k, tid in self._boxes(res_w)]
+        for xyxy, c, entry, tid, raw, source in boxes:
+            c = float(c)
+            decided = self._classify(entry, c, tid, track, area, xyxy)
+            if decided is None:
+                continue
+            ent, kind = decided
+            if not self._accept(kind, c, tid, track):
+                continue
+            label = ent.name if ent else "unknown object"
+            material = ent.category if ent else "UNKNOWN"
+            ref = self._ref_for(kind, tid) if (track and tid is not None) else None
+            out.append(Detection(kind, label, c, tuple(map(float, xyxy)), tid, source, ref, material, raw))
+        self.last_latency_ms = (time.perf_counter() - t0) * 1000
+        return FrameResult(out, self.last_latency_ms)

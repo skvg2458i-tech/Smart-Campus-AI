@@ -43,29 +43,95 @@ class CameraConfig:
 # COCO class ids that are reasonable *waste candidates*. Only these COCO
 # classes are ever labelled as waste - everything else COCO detects is ignored.
 # COCO cannot detect paper, wrappers or generic litter; that needs custom weights.
-COCO_PERSON_ID = 0
+COCO_PERSON_ID = 0                       # COCO class 0  "person"
 COCO_WASTE_CLASSES: dict[int, str] = {
-    39: "plastic_bottle",   # COCO "bottle"
-    41: "cup",              # COCO "cup" (disposable cups)
+    39: "plastic_bottle",   # COCO class 39 "bottle"
+    41: "cup",              # COCO class 41 "cup" (disposable cups)
+}
+# Carried items: detected and tracked for context, NEVER treated as waste.
+COCO_ITEM_CLASSES: dict[int, str] = {
+    24: "backpack",         # COCO class 24
+    28: "suitcase",         # COCO class 28
 }
 
 # Categories used by the custom waste model (training/ pipeline).
 CUSTOM_WASTE_CATEGORIES = ["plastic_bottle", "paper", "wrapper", "food_packaging", "other_litter"]
 
+# Display prefixes for temporary, anonymous tracking IDs:
+# P- person, W- waste-type object, O- ordinary object, B- dustbin, U- unknown object.
+ID_PREFIX = {"person": "P", "waste": "W", "item": "O", "bin": "B", "unknown": "U"}
+
+
+DETECTOR_MODES = {
+    "coco": "Standard YOLO (YOLO11n, 80 COCO classes)",
+    "world": "YOLO-World open-vocabulary (YOLOv8s-worldv2 + text prompts from ai/taxonomy.yaml)",
+    "custom": "Custom-trained waste model (models/waste_custom.pt) + YOLO11n for people",
+}
+
+
+def _auto_device() -> str:
+    try:
+        import torch
+        return "0" if torch.cuda.is_available() else "cpu"
+    except Exception:  # pragma: no cover
+        return "cpu"
+
 
 @dataclass
 class ModelConfig:
-    # Pretrained COCO model for people (+ bottles/cups). Downloaded automatically by Ultralytics.
+    # Default detector mode; the Admin Console setting (app_settings.detector_mode) overrides it.
+    mode: str = _env("DETECTOR_MODE", "world")
+    # Standard COCO model (people + COCO objects). Downloaded automatically from the official
+    # Ultralytics GitHub release. yolo11s.pt is more accurate but ~2x slower on CPU.
     person_model: str = _env("PERSON_MODEL", str(MODELS_DIR / "yolo11n.pt"))
-    # Optional custom-trained waste model. When this file exists it is used for
-    # waste and the COCO waste classes are switched off.
+    # Open-vocabulary model. First use also downloads the CLIP ViT-B/32 text encoder (~340 MB,
+    # cached in ~/.cache/clip); the vocabulary-baked model is then cached in models/cache/.
+    world_model: str = _env("WORLD_MODEL", str(MODELS_DIR / "yolov8s-worldv2.pt"))
+    # Optional custom-trained waste model (training/train.py writes it here).
     custom_waste_model: Path = Path(_env("WASTE_MODEL", str(MODELS_DIR / "waste_custom.pt")))
-    tracker: str = "bytetrack.yaml"
-    imgsz: int = _env("IMGSZ", 640, int)
-    person_conf: float = _env("PERSON_CONF", 0.45, float)
-    waste_conf: float = _env("WASTE_CONF", 0.30, float)
-    device: str = _env("DEVICE", "cpu")
+    trackers = {
+        "coco": str(BASE_DIR / "ai" / "trackers" / "bytetrack_campus.yaml"),
+        "custom": str(BASE_DIR / "ai" / "trackers" / "bytetrack_campus.yaml"),
+        "world": str(BASE_DIR / "ai" / "trackers" / "bytetrack_world.yaml"),
+    }
+    # Inference input size per mode (frame is resized by YOLO; smaller = faster).
+    imgsz = {"coco": _env("IMGSZ", 640, int), "custom": _env("IMGSZ", 640, int),
+             "world": _env("WORLD_IMGSZ", 480, int)}
+    # Run the detector on every Nth camera frame (1 = every frame). Skipped frames reuse the
+    # last boxes for display only; analysis runs on inferred frames.
+    infer_every: int = _env("INFER_EVERY", 1, int)
+    # Confidence needed to START a track / to NAME an object, per mode and kind.
+    thresholds = {
+        "coco":   {"person": 0.40, "waste": 0.25, "item": 0.35, "bin": 0.30, "unknown": 1.01},
+        "custom": {"person": 0.40, "waste": 0.25, "item": 0.35, "bin": 0.30, "unknown": 1.01},
+        # open-vocabulary scores run lower; waste NAMES need more evidence than everyday objects
+        "world":  {"person": 0.30, "waste": 0.30, "item": 0.20, "bin": 0.20, "unknown": 0.15},
+    }
+    # Confirmed tracks survive weaker frames (hand occlusion / motion blur) down to:
+    keep_conf: float = _env("KEEP_CONF", 0.10, float)
+    person_keep_conf: float = _env("PERSON_KEEP_CONF", 0.25, float)
+    # World mode: an object the detector localises but cannot name confidently becomes UNKNOWN OBJECT.
+    unknown_enabled: bool = _env("UNKNOWN_OBJECTS", True, bool)
+    unknown_min_area: float = 0.002      # fraction of frame area; smaller unknown boxes are ignored
+    device: str = _env("DEVICE", _auto_device())
     iou: float = 0.5
+
+    # legacy single-value accessors (used by older code / tests)
+    @property
+    def tracker(self) -> str:
+        return self.trackers.get(self.mode, self.trackers["coco"])
+
+    @property
+    def person_conf(self) -> float:
+        return self.thresholds.get(self.mode, self.thresholds["coco"])["person"]
+
+    @property
+    def waste_conf(self) -> float:
+        return self.thresholds.get(self.mode, self.thresholds["coco"])["waste"]
+
+    @property
+    def item_conf(self) -> float:
+        return self.thresholds.get(self.mode, self.thresholds["coco"])["item"]
 
 
 @dataclass
@@ -87,6 +153,12 @@ class ActionConfig:
     lost_timeout_s: float = 2.0          # possible drop + object lost this long -> uncertain
     crowd_radius: float = 0.6            # other people this close at drop time -> ambiguous association
     report_uncertain: bool = True        # create incident records for UNCERTAIN events too
+    observe_seconds: float = _env("OBSERVE_SECONDS", 60.0, float)  # watch period after a suspected drop
+    bin_margin: float = 0.15             # expand dustbin boxes by this fraction for "at the bin"
+    report_unattributed: bool = True     # object appears on the ground with no carrier seen -> UNCERTAIN
+    warmup_s: float = 10.0               # objects already there in the first seconds are not "new"
+    unattributed_person_window_s: float = 5.0
+    unattributed_min_age_s: float = 3.0     # ...and must have been seen (still) at least this long
     track_forget_s: float = 5.0
 
 

@@ -26,7 +26,8 @@ theme.apply()
 
 pages = {
     "Overview": [st.Page("dashboards/home.py", title="Home", icon=":material/home:", default=True)],
-    "Administrator": [st.Page("dashboards/admin.py", title="Admin Console", icon=":material/admin_panel_settings:")],
+    "Administrator": [st.Page("dashboards/admin.py", title="Admin Console", icon=":material/admin_panel_settings:"),
+                      st.Page("dashboards/ai_lab.py", title="AI Test Lab", icon=":material/science:")],
     "Students": [st.Page("dashboards/student.py", title="Student Portal", icon=":material/school:")],
 }
 with st.sidebar:

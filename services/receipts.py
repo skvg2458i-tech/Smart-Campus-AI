@@ -73,10 +73,19 @@ def generate_receipt(fine: dict, out_dir: Path | None = None) -> Path:
 
     y -= 4 * mm
     c.setFillColor(NAVY); c.setFont("Helvetica-Bold", 12); c.drawString(18 * mm, y, "Incident"); y -= 8 * mm
+    evidence_ref = f"evidence/{fine['incident_id']}/"
+    files = [n for n, key in (("snapshot.jpg", "screenshot_path"), ("person.jpg", "person_photo_path"),
+                              ("object.jpg", "object_photo_path"), ("clip.mp4", "clip_path")) if fine.get(key)]
     for k, v in [("Incident ID", fine["incident_id"]), ("Event time", fine["event_time"]),
-                 ("AI category", fine["detection_category"]), ("Object", fine["object_category"]),
+                 ("AI category", fine["detection_category"]),
+                 ("Object", f"{fine['object_category']} ({fine.get('object_ref') or '-'})"),
+                 ("Tracked person", f"{fine.get('person_ref') or '-'} (temporary tracking ID)"),
                  ("AI confidence", f"{fine['confidence']:.2f}"),
-                 ("Verified by", f"{fine['reviewed_by']} at {fine['reviewed_at']}")]:
+                 ("Verified by", f"{fine['reviewed_by']} at {fine['reviewed_at']}"),
+                 ("Student linked by", f"{fine.get('student_assigned_by') or '-'} at "
+                                       f"{fine.get('student_assigned_at') or '-'} (manual)"),
+                 ("Evidence reference", evidence_ref),
+                 ("Evidence files", ", ".join(files) or "-")]:
         row(y, k, v); y -= 6.5 * mm
 
     y -= 6 * mm
