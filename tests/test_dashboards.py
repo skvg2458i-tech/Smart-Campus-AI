@@ -53,27 +53,39 @@ def test_admin_requires_login(tmpdb):
     at.text_input[1].input("admin@123")
     at.button[0].click().run()
     _no_errors(at)
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
 
 
-def test_admin_confirm_and_fine_then_student_sees_it(tmpdb):
+def _btn(at, text):
+    return next(b for b in at.button if text in b.label)
+
+
+def test_admin_confirm_associate_fine_then_student_sees_it(tmpdb):
     iid = _fixture_incident()
     at = AppTest.from_file(str(PAGES / "admin.py"), default_timeout=60)
     at.session_state["admin_user"] = "admin"
     at.run()
     _no_errors(at)
-    # review form: pick first fictional student, confirm
-    confirm = next(b for b in at.button if "Confirm" in b.label)
-    confirm.click().run()
+    page = " ".join(m.value for m in at.markdown)
+    assert iid in page and "Unknown Student" in page and "Not available" in page
+    _btn(at, "View evidence").click().run()
     _no_errors(at)
-    assert svc.get_incident(iid)["status"] == "CONFIRMED"
-    at.selectbox[0].set_value("CONFIRMED").run()
-    gen = next(b for b in at.button if "Generate DEMO receipt" in b.label)
-    gen.click().run()
+    _btn(at, "Confirm incident").click().run()
+    _no_errors(at)
+    inc = svc.get_incident(iid)
+    assert inc["status"] == "CONFIRMED" and inc["assigned_student_id"] is None   # confirm != identify
+    assert not any("Generate DEMO fine" in b.label for b in at.button)          # no fine without a student
+    target = svc.list_students()[2]
+    at.selectbox(key=f"stu_{iid}").set_value(target["id"]).run()
+    _btn(at, "Save student association").click().run()
+    _no_errors(at)
+    assert svc.get_incident(iid)["assigned_student_id"] == target["id"]
+    _btn(at, "Generate DEMO fine").click().run()
     _no_errors(at)
     fines = svc.list_fines()
     assert len(fines) == 1 and fines[0]["incident_id"] == iid
     student_id = fines[0]["student_id"]
+    assert student_id == target["id"]
 
     st_app = AppTest.from_file(str(PAGES / "student.py"), default_timeout=60)
     me = next(s for s in svc.list_students() if s["id"] == student_id)
@@ -90,10 +102,39 @@ def test_admin_confirm_and_fine_then_student_sees_it(tmpdb):
 def test_other_student_sees_no_fines(tmpdb):
     iid = _fixture_incident()
     s1, s2 = svc.list_students()[:2]
-    svc.confirm_incident(iid, s1["id"], "admin")
+    svc.confirm_incident(iid, "admin")
+    svc.associate_student(iid, s1["id"], "admin")
     svc.issue_fine(iid, 200, "admin")
     at = AppTest.from_file(str(PAGES / "student.py"), default_timeout=30)
     at.session_state["student"] = s2
     at.run()
     _no_errors(at)
     assert len(at.dataframe) == 0
+
+
+def test_test_lab_renders_for_admin_only(tmpdb):
+    at = AppTest.from_file(str(PAGES / "ai_lab.py"), default_timeout=60).run()
+    _no_errors(at)
+    assert not any("Start recording" in b.label for b in at.button)     # sign-in form only
+    at = AppTest.from_file(str(PAGES / "ai_lab.py"), default_timeout=60)
+    at.session_state["admin_user"] = "admin"
+    at.run()
+    _no_errors(at)
+    rec = _btn(at, "Start recording")
+    assert rec.disabled                       # camera is not running in the test
+
+
+def test_admin_fine_button_hidden_for_disposed_incident(tmpdb):
+    iid = _fixture_incident()
+    s1 = svc.list_students()[0]
+    svc.confirm_incident(iid, "admin")
+    svc.associate_student(iid, s1["id"], "admin")
+    svc.record_disposal({"verified": True, "method": "ENTERED_BIN_OPENING", "object_label": "plastic bottle",
+                         "object_ref": "W-009", "incident_id": iid, "reasons": ["fixture"]}, {})
+    at = AppTest.from_file(str(PAGES / "admin.py"), default_timeout=60)
+    at.session_state["admin_user"] = "admin"
+    at.session_state["sel_inc"] = iid
+    at.run()
+    _no_errors(at)
+    assert not any("Generate DEMO fine" in b.label for b in at.button)
+    assert any("Fine not possible" in w.value for w in at.warning)

@@ -1,0 +1,9 @@
+# ByteTrack for YOLO-World (open-vocabulary scores are lower than closed-set YOLO scores).
+# new_track_thresh must not exceed the UNKNOWN-object floor, so unknown objects get IDs too.
+tracker_type: bytetrack
+track_high_thresh: 0.15
+track_low_thresh: 0.08
+new_track_thresh: 0.15
+track_buffer: 45
+match_thresh: 0.8
+fuse_score: true

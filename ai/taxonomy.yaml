@@ -1,0 +1,87 @@
+# Object taxonomy for Smart Campus AI  (edit freely - no code changes needed)
+#
+# Each entry:
+#   name:     label shown on screen
+#   prompts:  text prompts given to YOLO-World (open-vocabulary mode). The first prompt is
+#             the "main" one; extra prompts are synonyms that map back to the same entry.
+#   category: PERSON | PLASTIC_WASTE | PAPER_WASTE | FOOD_WASTE | METAL_WASTE | GLASS_WASTE |
+#             OTHER_WASTE | NON_WASTE | DUSTBIN
+#   coco:     (optional) COCO class name used by the standard YOLO model for this entry
+#   conf:     (optional) per-entry minimum confidence to START a track (default per mode)
+#   enabled:  (optional) false = do not ask the model for it
+#
+# A *_WASTE category means "this kind of object becomes litter when discarded". It is NOT a
+# littering decision: a bottle in someone's hand is a waste-type object that is CARRIED, not litter.
+# Littering is decided over time by ai/action_analysis.py and always needs administrator review.
+
+entries:
+  # ----------------------------------------------------------------- people
+  - {name: person, prompts: [person], category: PERSON, coco: person}
+
+  # ----------------------------------------------------------------- plastic
+  - {name: plastic bottle, prompts: [plastic bottle, water bottle, bottle], category: PLASTIC_WASTE, coco: bottle}
+  - {name: plastic cup, prompts: [plastic cup, disposable cup, cup], category: PLASTIC_WASTE, coco: cup}
+  - {name: plastic bag, prompts: [plastic bag, polythene bag, carry bag], category: PLASTIC_WASTE}
+  - {name: plastic wrapper, prompts: [plastic wrapper, chips packet, candy wrapper, snack wrapper], category: PLASTIC_WASTE}
+  - {name: plastic container, prompts: [plastic container, plastic box], category: PLASTIC_WASTE}
+  - {name: food packaging, prompts: [food packaging, takeaway container, food box], category: PLASTIC_WASTE}
+
+  # ----------------------------------------------------------------- paper
+  - {name: paper sheet, prompts: [sheet of paper, paper, crumpled paper], category: PAPER_WASTE}
+  - {name: newspaper, prompts: [newspaper], category: PAPER_WASTE}
+  - {name: cardboard, prompts: [cardboard box, cardboard], category: PAPER_WASTE}
+  - {name: tissue paper, prompts: [tissue paper, napkin], category: PAPER_WASTE}
+  - {name: paper cup, prompts: [paper cup], category: PAPER_WASTE}
+  - {name: paper packaging, prompts: [paper bag, paper packaging], category: PAPER_WASTE}
+
+  # ----------------------------------------------------------------- food
+  - {name: banana peel, prompts: [banana peel, banana], category: FOOD_WASTE, coco: banana}   # COCO detects whole bananas; peels only approximately
+  - {name: fruit peel, prompts: [fruit peel, orange peel], category: FOOD_WASTE}
+  - {name: apple core, prompts: [apple core, apple], category: FOOD_WASTE, coco: apple}
+  - {name: food scraps, prompts: [food scraps, leftover food, food waste], category: FOOD_WASTE}
+  - {name: vegetable waste, prompts: [vegetable waste, vegetable peel], category: FOOD_WASTE}
+
+  # ----------------------------------------------------------------- metal
+  - {name: aluminum can, prompts: [aluminum can, soda can, drink can], category: METAL_WASTE}
+  - {name: tin can, prompts: [tin can, metal can], category: METAL_WASTE}
+  - {name: metal container, prompts: [metal container], category: METAL_WASTE}
+
+  # ----------------------------------------------------------------- glass
+  - {name: glass bottle, prompts: [glass bottle, beer bottle], category: GLASS_WASTE}   # COCO "wine glass" is a different object
+  - {name: glass container, prompts: [glass jar, glass container], category: GLASS_WASTE}
+
+  # ----------------------------------------------------------------- other waste
+  - {name: disposable plate, prompts: [disposable plate, paper plate], category: OTHER_WASTE}
+  - {name: cloth, prompts: [cloth rag, piece of cloth], category: OTHER_WASTE}
+  - {name: packaging material, prompts: [packaging material, bubble wrap, styrofoam], category: OTHER_WASTE}
+
+  # ----------------------------------------------------------------- bins
+  - {name: dustbin, prompts: [trash can, dustbin, garbage bin, waste bin], category: DUSTBIN}
+
+  # ----------------------------------------------------------------- ordinary objects (never waste)
+  - {name: shoe, prompts: [shoe, sneaker, sandal], category: NON_WASTE}
+  - {name: backpack, prompts: [backpack, school bag], category: NON_WASTE, coco: backpack}
+  - {name: handbag, prompts: [handbag], category: NON_WASTE, coco: handbag}
+  - {name: suitcase, prompts: [suitcase], category: NON_WASTE, coco: suitcase}
+  - {name: book, prompts: [book, notebook], category: NON_WASTE, coco: book}
+  - {name: mobile phone, prompts: [mobile phone, cell phone, smartphone], category: NON_WASTE, coco: cell phone}
+  - {name: laptop, prompts: [laptop], category: NON_WASTE, coco: laptop}
+  - {name: keyboard, prompts: [keyboard], category: NON_WASTE, coco: keyboard}
+  - {name: mouse, prompts: [computer mouse], category: NON_WASTE, coco: mouse}
+  - {name: chair, prompts: [chair], category: NON_WASTE, coco: chair}
+  - {name: table, prompts: [table, desk], category: NON_WASTE, coco: dining table}
+  - {name: box, prompts: [box], category: NON_WASTE}
+  - {name: headphones, prompts: [headphones], category: NON_WASTE}
+  - {name: pillow, prompts: [pillow, cushion], category: NON_WASTE}
+  - {name: bed, prompts: [bed], category: NON_WASTE, coco: bed}
+  - {name: couch, prompts: [sofa], category: NON_WASTE, coco: couch}
+  - {name: tv, prompts: [television, monitor], category: NON_WASTE, coco: tv}
+  - {name: remote, prompts: [remote control], category: NON_WASTE, coco: remote}
+  - {name: bowl, prompts: [bowl], category: NON_WASTE, coco: bowl}
+  - {name: umbrella, prompts: [umbrella], category: NON_WASTE, coco: umbrella}
+  - {name: clock, prompts: [clock], category: NON_WASTE, coco: clock}
+  - {name: scissors, prompts: [scissors], category: NON_WASTE, coco: scissors}
+  - {name: plant, prompts: [potted plant], category: NON_WASTE, coco: potted plant}
+
+# Prompts that mean "some object, name unknown" -> shown as UNKNOWN OBJECT (never waste).
+unknown_prompts: [object, item]

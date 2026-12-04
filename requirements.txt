@@ -15,3 +15,4 @@ pillow>=10.0
 pytest>=8.0
 imageio-ffmpeg>=0.5     # bundled ffmpeg -> browser-playable H.264 evidence clips
 pypdf>=4.0               # tests: read receipt text
+mediapipe>=0.10      # hand landmarks for hand/object association (models/hand_landmarker.task, official Google model)
