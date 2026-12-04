@@ -89,7 +89,7 @@ class ScriptedDetector:
     def __init__(self, frames):
         self.frames = iter(frames)
 
-    def detect(self, frame, track=True):
+    def detect(self, frame, track=True, t=None):
         return FrameResult(next(self.frames))
 
     def reset_tracking(self):
@@ -99,43 +99,107 @@ class ScriptedDetector:
         return {"test_double": True}
 
 
-def _p(x):
-    return Detection("person", "person", 0.9, (x, 150, x + 160, 570), 1, ref="P-001")
+class ScriptedHands:
+    """Test double for the MediaPipe hand tracker."""
+    available = True
+    last_latency_ms = 1.0
+
+    def __init__(self, frames):
+        self.frames = iter(frames)
+
+    def detect(self, frame):
+        return next(self.frames)
 
 
-def _b(cx, cy):
-    return Detection("waste", "plastic_bottle", 0.7, (cx - 10, cy - 20, cx + 10, cy + 20), 7, ref="W-001")
+def _p(x=400):
+    return Detection("person", "person", 0.9, (x, 100, x + 260, 700), 1, ref="P-001")
 
 
-def test_suspected_incident_saves_person_object_frame_video_and_db_row(tmp_path, monkeypatch):
+def _b(cx, by):
+    return Detection("waste", "plastic bottle", 0.7, (cx - 10, by - 40, cx + 10, by), 7, ref="W-001",
+                     material="PLASTIC_WASTE")
+
+
+def _hand(x, y):
+    from ai.hands import Hand
+    return Hand(x, y, (x - 30, y - 30, x + 30, y + 30), 0.9)
+
+
+def test_holding_writes_nothing_and_a_real_drop_writes_one_evidence_package(tmp_path, monkeypatch):
     db = tmp_path / "p.db"
     init_db(db)
     monkeypatch.setattr("database.db.DB_PATH", db)
-    script, px = [], 100
-    for _ in range(30):
-        px += 8
-        script.append([_p(px), _b(px + 150, 380)])
-    by = 380
-    for i in range(8):
-        px += 8; by += 35
-        script.append([_p(px), _b(px - 8 * i + 150, by)])
-    bx = px - 56 + 150
-    for _ in range(40):
-        px += 12
-        script.append([_p(px), _b(bx, by)])
-    pipe = Pipeline(ScriptedDetector(script), db_path=db, evidence_root=tmp_path / "ev")
+    dets, hands = [], []
+    for _ in range(150):                                  # 10 s holding the bottle still
+        dets.append([_p(), _b(520, 340)]); hands.append([_hand(520, 320)])
+    hold_frames = len(dets)
+    y = 340
+    while y < 650:                                        # released: falls while the hand stays up
+        y = min(650, y + 45)
+        dets.append([_p(), _b(520, y)]); hands.append([_hand(520, 320)])
+    for _ in range(80):                                   # settles; observation continues
+        dets.append([_p(), _b(520, 650)]); hands.append([_hand(520, 320)])
+    ev_root = tmp_path / "ev"
+    pipe = Pipeline(ScriptedDetector(dets), db_path=db, evidence_root=ev_root, hand_tracker=ScriptedHands(hands))
     pipe.start_session()
     frame = np.full((720, 1280, 3), 120, np.uint8)
-    for i in range(len(script)):
+    for i in range(len(dets)):
         pipe.process(frame, t=1000 + i / 15)
+        if i == hold_frames - 1:
+            assert not ev_root.exists() or not any(ev_root.rglob("*")), "holding must not write evidence"
+            assert pipe.incident_ids == []
     pipe.end_session()
 
-    assert len(pipe.incident_ids) == 1
+    assert len(pipe.incident_ids) == 1                    # one drop -> one incident
     inc = svc.get_incident(pipe.incident_ids[0], db)
     assert inc["detection_category"] == "SUSPECTED_LITTERING"
     assert inc["status"] == "AWAITING_VERIFICATION" and inc["assigned_student_id"] is None
     assert inc["person_ref"] == "P-001" and inc["object_ref"] == "W-001"
-    for key in ("person_photo_path", "object_photo_path", "screenshot_path", "frame_path", "metadata_path",
-                "clip_path"):
+    for key in ("pre_event_path", "release_path", "ground_path", "post_event_path", "person_photo_path",
+                "object_photo_path", "screenshot_path", "frame_path", "metadata_path", "clip_path"):
         assert inc[key] and Path(inc[key]).exists(), key
     assert svc.student_display(inc) == ("Unknown Student", "Not available")
+
+
+# ------------------------------------------------------- object recognition: visibility & fair naming
+def test_visibility_flags_cut_off_close_and_blurred_objects():
+    from ai.detector import assess_visibility
+    cfg = ModelConfig()
+    rng = np.random.default_rng(0)
+    sharp = rng.integers(0, 255, (540, 960, 3), dtype=np.uint8)          # high-detail texture
+    assert assess_visibility(sharp, (300, 200, 400, 300), cfg) == []
+    assert "cut off by the frame edge" in assess_visibility(sharp, (0, 200, 100, 300), cfg)
+    assert "very close to the camera" in assess_visibility(sharp, (100, 50, 800, 500), cfg)
+    flat = np.full((540, 960, 3), 128, np.uint8)                          # no detail = blurred
+    assert "blurred" in assess_visibility(flat, (300, 200, 400, 300), cfg)
+
+
+def test_box_size_never_changes_the_category():
+    d = _bare_detector("world")
+    bottle = d.taxonomy.by_name("plastic bottle")
+    small = d._classify(bottle, 0.5, 1, True, 960 * 540, (400, 200, 440, 280))
+    huge = d._classify(bottle, 0.5, 2, True, 960 * 540, (50, 20, 900, 530))
+    assert small[0].name == huge[0].name == "plastic bottle" and small[1] == huge[1] == "waste"
+
+
+def test_low_visibility_frames_cannot_establish_a_name():
+    d = _bare_detector("world")
+    box = (0, 0, 900, 530)
+    item = d.taxonomy.by_name("box")
+    for _ in range(10):                                  # close-up, cut-off view keeps saying "box"
+        r = d._classify(item, 0.6, 3, True, 960 * 540, box, low_vis=True)
+    assert r == (None, "unknown")                        # never confirmed from poor views alone
+
+
+def test_ambiguous_waste_vs_non_waste_is_not_named():
+    d = _bare_detector("world")
+    bottle, phone = d.taxonomy.by_name("plastic bottle"), d.taxonomy.by_name("mobile phone")
+    box = (300, 100, 500, 400)
+    for i in range(6):                                   # alternates bottle / phone with similar scores
+        r = d._classify(bottle if i % 2 else phone, 0.5, 4, True, 960 * 540, box)
+    assert r == (None, "unknown")
+
+
+def test_equal_naming_threshold_for_waste_and_non_waste():
+    cfg = ModelConfig()
+    assert cfg.thresholds["world"]["waste"] == cfg.thresholds["world"]["item"]

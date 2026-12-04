@@ -181,6 +181,148 @@ or dustbins.
 running model detected during the test window and stored in `object_tests`; the Report tab builds
 a Markdown/JSON report in `reports/` with PASS / FAIL / UNSUPPORTED / NOT TESTED per item.
 
+## 5b. Object recognition vs action recognition (upgrade 3)
+
+**Bugs found in the real webcam data (26 Nov 2026) and their causes**
+
+| Symptom | Root cause | Fix |
+|---|---|---|
+| Close-up objects named NON-WASTE | everyday-object names needed only 0.20 confidence vs 0.30 for waste names, so unsure close-ups defaulted to non-waste; lifetime label voting let early wrong labels win; no visibility check | equal naming threshold (0.28) for waste and non-waste; recency-weighted voting; low-visibility frames (cut off by frame edge, ≥ 35 % of the frame, blurred) count 30 % and can never establish a name → shown LOW VISIBILITY / UNKNOWN; a near-tie between a waste and a non-waste name → UNKNOWN |
+| Holding a phone created an incident with photos (INC-20261126-011027) | "possible drop" only needed the object to move *down* relative to the person (lowering the hand); a label flip (aluminum can → mobile phone) made the waste track look "lost after a drop"; incident photos were taken at decision time; unknown-object review photos were saved for held objects | new action-recognition module with MediaPipe hands: a release needs separation from the hand; all object kinds are followed by track ID (label flips don't lose the object); evidence comes from an in-memory ring buffer only for genuine events; no review photos of held objects |
+
+**Module A – object recognition** (`ai/detector.py`, `ai/taxonomy.py`): name, category, waste status,
+confidence, ID, visibility. Box size never changes the category.
+
+**Module B – action recognition** (`ai/hands.py`, `ai/ground.py`, `ai/action_analysis.py`):
+
+* **Hands**: MediaPipe Hand Landmarker (official Google model, 44 ms/frame, hand found in 99 % of
+  webcam frames) chosen over YOLO11n-pose wrists (0 wrists found at desk distance). It runs only when an
+  object is near a person or mid-action. Without visible hands the association is UNCERTAIN and the
+  system never raises SUSPECTED_LITTERING.
+* **States**: OBJECT_DETECTED → OBJECT_HELD → OBJECT_CARRIED → OBJECT_RELEASED → OBJECT_FALLING →
+  OBJECT_ON_GROUND → SUSPECTED_LITTERING / UNCERTAIN / UNKNOWN_PERSON → AWAITING_ADMIN_REVIEW →
+  CONFIRMED / REJECTED; plus OBJECT_PICKED_UP, SELF_CORRECTED, CLEANED_BY_OTHER_PERSON, DISPOSED_IN_DUSTBIN.
+* **SUSPECTED_LITTERING needs all six**: tracked person + object, prior hand association, separation from
+  the hand (≥ 1.2 hand sizes for ≥ 0.25 s, or a clear independent fall), downward fall (≥ 0.25 H/s, ≥ 6 % H),
+  bottom-centre inside the calibrated ground polygon, settled ≥ 0.8 s. Anything weaker is UNCERTAIN;
+  a fall with nobody visible is UNKNOWN_PERSON; landing at a dustbin is DISPOSED_IN_DUSTBIN (no incident);
+  coming to rest outside the ground zone (table/shelf) is no event. Non-waste items (phone, book) are logged only.
+* **One cycle, one incident**: a new incident for the same object needs a new pick-up, release and ground contact.
+* **Ground zone**: Admin Console → Settings → *Ground zone calibration* (4-corner polygon previewed on
+  the live frame). Objects are tested at their bottom-centre point.
+* **Evidence**: frames live in a 12 s in-memory ring buffer; nothing is written while people hold or carry
+  things. Each genuine event writes `pre_event.jpg`, `release.jpg`, `ground.jpg`, `post_event.jpg`,
+  `person.jpg` (at release), `object.jpg` (on the ground), `clip.mp4` and `metadata.json` (IDs, timestamps,
+  confidence, state timeline).
+
+**Acceptance tests (AI Test Lab → Scenario tests, T1–T10)** are scored from the pipeline's own logs.
+Status on 26 Nov 2026: automated rule/pipeline tests pass (53); **the ten real webcam tests have not been
+recorded yet** (they need someone in front of the camera). Observed live without a recorded run: objects
+cut off by the frame edge were shown as LOW VISIBILITY / UNKNOWN, and with nobody in view the hand model
+did not run and no evidence was written in 20 s.
+
+## 5c. Proper dustbin disposal is never fined (upgrade 4)
+
+**Why disposal could previously end as littering / a fine**
+1. A detected dustbin was forgotten 2 s after its last detection - a person standing in front of the bin
+   (the normal case when throwing something in) hid it, so the throw fell through to the ground-zone logic.
+2. "At the bin" meant inside the bin box enlarged by 15 %: landing *beside* the bin counted as disposal, and
+   an object carried past the bin that was briefly hidden counted too. Entry was never verified.
+3. Disposals were not stored at all (no positive record).
+4. The fine backend only checked "CONFIRMED + student linked": an incident whose object the AI later saw being
+   binned / cleaned up, or an UNCERTAIN incident, could still be fined. (The admin warning also checked stale
+   status names and never showed.)
+
+**Fix**
+* Dustbins are remembered for 120 s; admins can also mark **fixed dustbin zones** (Settings).
+* `DISPOSED_IN_DUSTBIN` (record classification `PROPER_WASTE_DISPOSAL`) only when entry is verified: the object
+  disappears through the bin's **opening** (top band) while moving in and does not reappear within 1.5 s, or comes to
+  rest **inside** the bin. Vanishing at the bin's front/side → `DISPOSAL_UNVERIFIED` (not proper disposal, not
+  littering). Landing outside the bin → normal littering analysis (admin review).
+* Disposals are stored in their own table `disposal_events` (no relation to fines) and shown in
+  **Admin Console → ♻️ Proper Waste Disposal**; they never appear in incidents, violation analytics or the student portal.
+* Backend fine rule (`fine_block_reason` + database trigger): a fine needs an administrator-CONFIRMED incident that
+  the AI classified as **SUSPECTED_LITTERING**, with a linked student, and **not** followed by proper disposal,
+  cleanup, self-correction or pick-up. Disposal IDs and disposal categories are rejected by the database itself.
+* A littered object later put into a bin (by anyone) marks its incident `DISPOSED_IN_DUSTBIN` - no fine possible.
+
+Automated tests: `tests/test_disposal.py` covers all ten required scenarios plus near-miss, occluded bin,
+fixed-zone, duplicate and end-to-end cases (79 tests pass in total). Real webcam disposal tests are still to be recorded.
+
+## 5d. Two-stage object identification (upgrade 5)
+
+**Why visually different objects got wrong / unstable labels (diagnosis, 1 Dec 2026)**
+1. Naming was a by-product of detection: YOLO-World chose a label from prompt scores on the whole frame
+   resized to 480 px - a phone or headphones were only ~40-60 px when named; the object's own crop was never examined.
+2. Prompt overlap: "can" in *aluminum / tin / metal / trash can* (headphones and an orange phone became "aluminum can"),
+   "box" vs *cardboard / plastic / food box*, "bottle" vs *water / glass / beer bottle*, "paper" vs *book / notebook*,
+   "bag" vs *plastic / hand / school bag*. Near-synonyms split the score; class-agnostic NMS keeps only the top one,
+   so the winner flipped between frames.
+3. The detector's box score was used as a naming confidence, with no top-1 vs top-2 margin check
+   (bottle vs can was never flagged as ambiguous).
+4. A name stayed "proven" by the best score it EVER had on the track - that maximum never decayed, so one early
+   wrong 0.45 kept the name valid for the life of the track.
+5. "Very close to the camera" alone blocked naming (a size rule).
+6. No background class: crops of a hand, face or wall were forced into the nearest object label.
+
+**Fix - separate stages**
+* **Detector** (YOLO-World / YOLO11n + ByteTrack): locates and tracks regions; its label is kept as *raw detector label* only.
+* **Crop classifier** (`ai/identify.py`): OpenAI **CLIP ViT-B/32** zero-shot over the taxonomy labels (2 prompt templates per
+  synonym, best prompt per label) plus 10 explicit background classes (hand, fingers, face, person, wall, floor, bed sheet,
+  ceiling, curtain, blur). Crops are letter-boxed (not centre-cropped) to 224 px.
+  * too small (< 28 px), cut off by the frame edge, or blurred -> **LOW VISIBILITY** (no name)
+  * background wins / background >= 0.50 -> **UNKNOWN OBJECT**; best < 0.40 -> UNKNOWN; best - second < 0.15 -> UNKNOWN (ambiguous)
+  * a close but sharp, fully visible object is named normally (size never changes the category)
+* **Track identity**: only observations from the last 3 s count, weighted with a 1 s half-life; a name needs >= 2 clear views
+  and >= 65 % of the weighted evidence, otherwise UNKNOWN OBJECT. An early wrong label is out-voted within seconds.
+* **Waste classifier**: the final name -> category -> waste status (`ai/taxonomy.py`); LOW / UNKNOWN -> UNCERTAIN.
+  Holding / carrying is decided separately by the action analyser.
+* Settings: `config.IdentifyConfig` (model file, device, input size, min_prob, margin, background_max, min_crop_px,
+  classify_every_s, max_crops_per_frame, window / half-life / min views / share). `SCAI_CLASSIFIER=none` falls back to the
+  detector label with the same fusion rules.
+* The AI Test Lab table shows, per object: track ID, final label, identity (NAMED / UNKNOWN / LOW_VISIBILITY), classifier label
+  and score, raw detector label and score, category, waste status, visibility and the reason.
+
+**Model setup (local only - no frames leave the laptop)**
+
+| File | Official source | Licence | Notes |
+|---|---|---|---|
+| `weights/clip/ViT-B-32.pt` (354 MB) | openaipublic.azureedge.net/clip/models/40d365715913c9da98579312b702a82c18be219cc2a73407c4526f58eba950af/ViT-B-32.pt | OpenAI CLIP (MIT) | SHA-256 verified = 40d36571...950af; already downloaded by Ultralytics for YOLO-World |
+| `clip` Python package | github.com/ultralytics/CLIP (installed by Ultralytics) | AGPL-3.0 (same as Ultralytics, already a dependency) | loads the local file, works offline |
+
+SigLIP was considered but would need a new package (open_clip / transformers) and another 400-800 MB download; CLIP was
+already installed, verified and works offline, so it was used.
+
+**Measured CPU performance (this laptop, no CUDA, 1 Dec 2026)**
+* CLIP load from the local file 5.7 s; text prompts encoded once (9 s), then cached in `models/cache/`.
+* CLIP image encoding: 148 ms (1 crop), 114 ms/crop (2), 93 ms/crop (4) - so it runs in a background thread, at most every
+  0.6 s per track and <= 2 crops per frame.
+* Live 25 s headless run: **5.3 FPS**, detector + identification **181 ms**/frame (p95 250 ms).
+  Inside the AI Test Lab page: **4.8 FPS**, 267 ms/frame (the dashboard shares the CPU).
+
+**Actual test results**
+* Automated: 98 tests pass. `tests/test_identification.py` covers bottle vs phone, can vs headphones, paper vs book, wrapper vs
+  background, hand occlusion, close / blurred / cut-off / tiny crops, ambiguous -> UNKNOWN, label stabilisation and recovery
+  from an early wrong label, and waste status separate from identity (scripted classifier double), plus two real-model tests.
+* Real CLIP on real crops from earlier webcam evidence on this laptop:
+
+  | Physical object | Old detector label | CLIP result | Verdict |
+  |---|---|---|---|
+  | plastic water bottle held in hand (25 Nov 21:34) | "cup" (COCO) | plastic bottle 0.84 -> NAMED | correct |
+  | pillow (25 Nov 22:21) | pillow | pillow 0.54 -> NAMED | correct |
+  | phone held in hand (25 Nov 22:21) | "aluminum can" (YOLO-World) | best 0.25 -> UNKNOWN OBJECT | no false waste name (not named either) |
+  | blank wall patch | - | background -> UNKNOWN | correct |
+  | dark sticker-covered handheld device (26 Nov 01:10) | "mobile phone" | remote 0.60 -> NAMED | ground truth unknown |
+* Live webcam check (1 Dec): only a person was in view (P-001, 0.88) - **no physical objects were presented**, so the object
+  checklist is **untested** live with the new stage. The window / wall were not falsely labelled.
+
+**Not supported / untested**: apart from the plastic bottle and pillow above, none of the 16 checklist objects has been
+physically tested with the new stage. CLIP is a general web-trained model; crumpled paper, wrappers, peels and food scraps on
+a campus floor are expected to be weaker than bottles. To add custom training data: photograph the real items (>= 150
+instances per class; varied floors, lighting and distances), label boxes in YOLO format, then run
+`python -m training.prepare_dataset`, `python -m training.train` and `python -m training.evaluate`
+(see `training/ANNOTATION_GUIDE.md`); the trained model is used by the `custom` detector mode.
+
 ## 6a. Incident workflow (no automatic student assignment)
 
 1. The AI raises an incident → **Awaiting verification**. The person is shown as

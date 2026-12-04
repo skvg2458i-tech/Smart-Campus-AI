@@ -14,8 +14,11 @@ Integrity rules enforced *inside SQLite* (not just the UI):
 * a fine can only be inserted for a CONFIRMED incident that has an associated student,
   and the fine's student must be that student
 * once fined, an incident's status and student can no longer change
+* fines only for AI-classified SUSPECTED_LITTERING (never UNCERTAIN / UNKNOWN_PERSON), never after the
+  AI observed proper disposal, cleanup or self-correction of that object
+* proper-disposal events live in their own table (disposal_events) and can never be an incident or a fine
 
-Schema version is kept in PRAGMA user_version (current: 3). ``init_db`` migrates
+Schema version is kept in PRAGMA user_version (current: 5). ``init_db`` migrates
 older databases in place after writing a backup copy to data/backups/.
 """
 from __future__ import annotations
@@ -70,7 +73,11 @@ CREATE TABLE IF NOT EXISTS incidents (
     confidence           REAL NOT NULL,
     activity             TEXT,                   -- e.g. "drop + walked away"
     reasons              TEXT,                   -- JSON list of analysis reasons
-    screenshot_path      TEXT,                   -- annotated full frame
+    screenshot_path      TEXT,                   -- annotated full frame at ground contact
+    pre_event_path       TEXT,                   -- frame ~2 s before the release
+    release_path         TEXT,                   -- frame when the object left the hand
+    ground_path          TEXT,                   -- frame when the object settled on the ground
+    post_event_path      TEXT,                   -- frame ~3 s after ground contact
     frame_path           TEXT,                   -- raw full frame
     person_photo_path    TEXT,
     object_photo_path    TEXT,
@@ -112,8 +119,13 @@ BEFORE INSERT ON fines
 FOR EACH ROW
 WHEN (SELECT status FROM incidents WHERE id = NEW.incident_id) IS NOT 'CONFIRMED'
   OR (SELECT assigned_student_id FROM incidents WHERE id = NEW.incident_id) IS NOT NEW.student_id
+  OR (SELECT detection_category FROM incidents WHERE id = NEW.incident_id) IS NOT 'SUSPECTED_LITTERING'
+  OR COALESCE((SELECT resolution FROM incidents WHERE id = NEW.incident_id), '') IN
+     ('DISPOSED_IN_DUSTBIN', 'PROPER_WASTE_DISPOSAL', 'CLEANED_BY_OTHER_PERSON', 'CLEANED_BY_OTHER',
+      'SELF_CORRECTED', 'OBJECT_PICKED_UP', 'PICKED_UP')
+  OR EXISTS (SELECT 1 FROM disposal_events WHERE id = NEW.incident_id)
 BEGIN
-    SELECT RAISE(ABORT, 'Fine requires an administrator-CONFIRMED incident assigned to the same student');
+    SELECT RAISE(ABORT, 'Fine refused: only an administrator-CONFIRMED SUSPECTED_LITTERING incident, assigned to this student and not followed by proper disposal / cleanup, can be fined');
 END;
 
 CREATE TRIGGER IF NOT EXISTS incidents_lock_after_fine
@@ -144,6 +156,38 @@ CREATE TABLE IF NOT EXISTS test_runs (
     operator     TEXT,
     notes        TEXT
 );
+
+-- Positive events: proper waste disposal. Deliberately NOT related to fines in any way.
+CREATE TABLE IF NOT EXISTS disposal_events (
+    id                  TEXT PRIMARY KEY,           -- DSP-...
+    created_at          TEXT NOT NULL,
+    event_time          TEXT NOT NULL,
+    status              TEXT NOT NULL CHECK (status IN ('VERIFIED', 'UNVERIFIED')),
+    classification      TEXT NOT NULL CHECK (classification IN ('PROPER_WASTE_DISPOSAL', 'DISPOSAL_UNVERIFIED')),
+    method              TEXT,                       -- ENTERED_BIN_OPENING | RESTING_IN_BIN | VANISHED_AT_BIN_FRONT
+    object_category     TEXT,
+    object_material     TEXT,
+    object_ref          TEXT,
+    person_ref          TEXT,                       -- only when reliably hand-associated
+    bin_ref             TEXT,
+    is_cleanup          INTEGER NOT NULL DEFAULT 0, -- someone disposed of earlier litter
+    related_incident_id TEXT REFERENCES incidents(id),
+    reasons             TEXT,
+    screenshot_path     TEXT,
+    release_path        TEXT,
+    clip_path           TEXT,
+    metadata_path       TEXT,
+    session_id          INTEGER REFERENCES monitor_sessions(id),
+    UNIQUE (session_id, object_ref, event_time)     -- one record per disposal
+);
+
+CREATE TRIGGER IF NOT EXISTS disposal_never_incident
+BEFORE INSERT ON incidents
+FOR EACH ROW
+WHEN NEW.detection_category IN ('DISPOSED_IN_DUSTBIN', 'PROPER_WASTE_DISPOSAL', 'DISPOSAL_UNVERIFIED')
+BEGIN
+    SELECT RAISE(ABORT, 'A dustbin disposal can never be stored as a littering incident');
+END;
 
 CREATE TABLE IF NOT EXISTS unknown_objects (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -209,7 +253,7 @@ CREATE INDEX IF NOT EXISTS idx_incidents_status ON incidents(status);
 CREATE INDEX IF NOT EXISTS idx_fines_student ON fines(student_id);
 """
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
 
 # v1 incidents columns, in order (used to copy data during the v1 -> v2 migration)
 _V1_INCIDENT_COLS = ["id", "created_at", "event_time", "detection_category", "object_category",
@@ -325,7 +369,14 @@ def init_db(db_path: Path | str | None = None) -> Path:
                 _migrate_rebuild_incidents(conn)
                 from services.logger import get_logger
                 get_logger("db").info("Database migrated to schema v%d (backup: %s)", SCHEMA_VERSION, backup)
+        # v5: the fines trigger gained stricter rules - always (re)create it from SCHEMA
+        conn.execute("DROP TRIGGER IF EXISTS fines_require_confirmed")
         conn.executescript(SCHEMA)
+        # v4: additive columns only (no rebuild needed; existing rows keep their data)
+        have = {r[1] for r in conn.execute("PRAGMA table_info(incidents)")}
+        for col in ("pre_event_path", "release_path", "ground_path", "post_event_path"):
+            if col not in have:
+                conn.execute(f"ALTER TABLE incidents ADD COLUMN {col} TEXT")
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     finally:
         conn.close()

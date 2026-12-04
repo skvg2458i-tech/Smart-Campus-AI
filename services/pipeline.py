@@ -1,8 +1,15 @@
-"""End-to-end frame pipeline: detect -> track -> analyse -> evidence -> incident.
+"""End-to-end frame pipeline:
+
+  object recognition (ai/detector.py)  ->  hand detection (ai/hands.py, only when needed)
+  ->  action recognition (ai/action_analysis.py)  ->  event evidence (services/evidence.py)
+  ->  incident (services/incidents.py, AWAITING admin review)
 
 ``Pipeline`` processes frames from any source (webcam or a video file).
 ``MonitorService`` runs the pipeline on the webcam in a background thread so the
 Streamlit UI can start/stop it and poll the latest annotated frame.
+
+Normal detection writes NOTHING to disk: frames only go into the in-memory ring buffer.
+Evidence is written only for a genuine event raised by the action-recognition module.
 """
 from __future__ import annotations
 
@@ -13,9 +20,10 @@ from datetime import datetime
 
 import numpy as np
 
-from ai.action_analysis import ActionAnalyzer, EventState
-from ai.annotate import crop, draw, label_crop, stamp
+from ai.action_analysis import INCIDENT_STATES, ActionAnalyzer, EventState
+from ai.annotate import crop, draw, label_crop
 from ai.detector import Detector
+from ai.ground import GroundZone
 from camera.stream import Camera, CameraError
 from config import settings
 from database.db import connect, new_incident_id, now_iso
@@ -26,10 +34,20 @@ from services.logger import get_logger
 log = get_logger("pipeline")
 
 
+def _near(box, other, margin=0.15) -> bool:
+    x1, y1, x2, y2 = box
+    a1, b1, a2, b2 = other
+    mw, mh = (a2 - a1) * margin, (b2 - b1) * margin
+    return not (x2 < a1 - mw or x1 > a2 + mw or y2 < b1 - mh or y1 > b2 + mh)
+
+
 class Pipeline:
-    def __init__(self, detector: Detector, db_path=None, evidence_root=None, create_incidents: bool = True):
+    def __init__(self, detector: Detector, db_path=None, evidence_root=None, create_incidents: bool = True,
+                 hand_tracker=None, ground: GroundZone | None = None, bin_zones: list | None = None):
         self.detector = detector
-        self.analyzer = ActionAnalyzer()
+        self.ground = ground or GroundZone()
+        self.analyzer = ActionAnalyzer(ground=self.ground, bin_zones=bin_zones)
+        self.hand_tracker = hand_tracker
         self.evidence = EvidenceRecorder(root=evidence_root)
         self.db_path = db_path
         self.create_incidents = create_incidents
@@ -42,17 +60,16 @@ class Pipeline:
         self.last_incident_t = -1e9
         self.events: list[dict] = []
         self.incident_ids: list[str] = []
+        self.disposal_ids: list[str] = []
         self.status = "Idle"
-        # latest raw crops per track, so a person who already walked away still has a photo
-        self._person_crops: dict[int, tuple[float, np.ndarray, str]] = {}
-        self._object_crops: dict[int, tuple[float, np.ndarray, str]] = {}
-        # per-frame observations (t, person refs, waste refs, item refs) for the AI Test Lab
+        # per-frame observations for the AI Test Lab
         self.frame_log: deque = deque(maxlen=20000)
         self.object_log: deque = deque(maxlen=20000)
         self.latencies: deque = deque(maxlen=300)
+        self.hand_latencies: deque = deque(maxlen=300)
         self.last_detections: list = []
+        self.last_hands: list = []
         self._frame_no = 0
-        self.save_unknown = True
         self._unknown_first: dict[int, float] = {}
         self._unknown_saved: set[int] = set()
 
@@ -60,8 +77,6 @@ class Pipeline:
     def start_session(self) -> None:
         self.detector.reset_tracking()
         self.analyzer.reset()
-        self._person_crops.clear()
-        self._object_crops.clear()
         self.frame_log.clear()
         self.object_log.clear()
         self._unknown_first.clear()
@@ -86,6 +101,17 @@ class Pipeline:
         self.evidence.flush()
         self.save_session(final=True)
 
+    # ------------------------------------------------------------ hands
+    def _need_hands(self, res) -> bool:
+        """Run the hand model only when an object is near a person or mid-action (saves CPU)."""
+        if self.hand_tracker is None or not getattr(self.hand_tracker, "available", False):
+            return False
+        busy = {"OBJECT_HELD", "OBJECT_CARRIED", "OBJECT_RELEASED", "OBJECT_FALLING", "AWAITING_ADMIN_REVIEW"}
+        if any(o.state.value in busy for o in self.analyzer.objects.values()):
+            return True
+        objs = [d for d in res.detections if d.category in ("waste", "unknown", "item")]
+        return any(_near(o.bbox, p.bbox) for o in objs for p in res.persons)
+
     # --------------------------------------------------------------- frame
     def process(self, frame: np.ndarray, t: float | None = None) -> np.ndarray:
         t = time.time() if t is None else t
@@ -95,14 +121,14 @@ class Pipeline:
             self.fps = (len(self._fps_times) - 1) / span if span > 0 else 0.0
         self._frame_no += 1
         every = max(1, getattr(getattr(self.detector, "cfg", None), "infer_every", 1) or 1)
-        if every > 1 and self._frame_no % every and self.last_detections is not None:
-            # skipped frame: show the last boxes, no inference / analysis (configurable speed-up)
+        if every > 1 and self._frame_no % every and self.last_detections:
             annotated = draw(frame, self.last_detections, self.analyzer.object_states(), fps=self.fps,
-                             status=self.status, ground_zone=settings.action.ground_zone)
-            self.evidence.push(annotated, self.fps or 10.0)
+                             status=self.status, ground=self.ground, hands=self.last_hands)
+            self.evidence.push(annotated, self.fps or 10.0, t, raw=frame)
             return annotated
 
-        res = self.detector.detect(frame, track=True)
+        # ---- A. object recognition
+        res = self.detector.detect(frame, track=True, t=t)
         self.latencies.append(res.inference_ms)
         persons, waste = res.persons, res.waste
         self.counters["frames"] += 1
@@ -110,54 +136,61 @@ class Pipeline:
         self.counters["waste_detections"] += len(waste)
         self.person_ids.update(d.track_id for d in persons if d.track_id is not None)
         self.waste_ids.update(d.track_id for d in waste if d.track_id is not None)
-
+        fa = float(frame.shape[0] * frame.shape[1])
         self.frame_log.append((t, [d.name for d in persons], [d.name for d in waste], [d.name for d in res.items]))
-        # richer per-frame log for the object-detection checklist: (t, [(ref, label, material, conf)])
-        self.object_log.append((t, [(d.name, d.label, d.material, round(d.conf, 3)) for d in res.detections]))
+        self.object_log.append((t, [(d.name, d.label, d.material, round(d.conf, 3), d.visibility,
+                                     round((d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1]) / fa, 3))
+                                    for d in res.detections]))
         self.last_detections = res.detections
-        self._save_unknown_objects(frame, res, t)
-        for d in res.detections:
-            if d.track_id is None:
-                continue
-            if d.category == "person":
-                self._person_crops[d.track_id] = (t, crop(frame, d.bbox, pad=0.08), d.name)
-            elif d.category == "waste":
-                self._object_crops[d.track_id] = (t, crop(frame, d.bbox, pad=0.6, min_size=96), d.name)
 
-        events = self.analyzer.update(res.detections, t, frame.shape)
+        # ---- B. action recognition (hands only when an object is near a person)
+        hands = None
+        if self.hand_tracker is not None and getattr(self.hand_tracker, "available", False):
+            hands = self.hand_tracker.detect(frame) if self._need_hands(res) else []
+            if hands:
+                self.hand_latencies.append(self.hand_tracker.last_latency_ms)
+        self.last_hands = hands or []
+        events = self.analyzer.update(res.detections, t, frame.shape, hands)
+        self._save_unknown_objects(frame, res, t)
+
         states = self.analyzer.object_states()
-        visible = {d.track_id for d in waste}
-        active = [s["state"] for tid, s in states.items()
-                  if tid in visible and s["state"] not in ("OBJECT_DETECTED", "NORMAL")]
-        carried = [s for tid, s in states.items() if tid in visible and s["activity"] in ("CARRIED", "PICKED_UP")]
-        observing = [s for s in states.values() if s.get("observing")]
+        vis_ids = {d.track_id for d in res.detections}
+        active = [s["state"] for tid, s in states.items() if tid in vis_ids and s["state"] in
+                  ("OBJECT_RELEASED", "OBJECT_FALLING", "AWAITING_ADMIN_REVIEW")]
+        held = [s for tid, s in states.items() if tid in vis_ids and s["state"] in ("OBJECT_HELD", "OBJECT_CARRIED")]
         if active:
-            self.status = "ALERT: " + ", ".join(sorted(set(active)))
-        elif observing:
-            self.status = f"Observing {observing[0]['ref']} after suspected drop"
-        elif carried:
-            self.status = f"{carried[0]['ref']} carried by {carried[0]['carrier']}"
+            self.status = "EVENT: " + ", ".join(sorted(set(active)))
+        elif held:
+            self.status = f"{held[0]['ref']} {held[0]['state'].replace('OBJECT_', '').lower()} by " \
+                          f"{held[0]['carrier'] or 'a hand'} - no incident"
         elif res.detections:
             self.status = (f"{len(persons)} person(s), {len(waste)} waste, {len(res.items)} object(s), "
                            f"{len(res.bins)} bin(s), {len(res.unknown)} unknown")
         else:
             self.status = "NORMAL - nothing detected"
 
-        annotated = draw(frame, res.detections, states, fps=self.fps, status=self.status,
-                         ground_zone=settings.action.ground_zone)
+        annotated = draw(frame, res.detections, states, fps=self.fps, status=self.status, ground=self.ground,
+                         hands=self.last_hands)
+        self.evidence.push(annotated, self.fps or 10.0, t, raw=frame)   # in-memory ring buffer only
         for ev in events:
-            self._handle_event(ev, frame, annotated, res, t)
-        self.evidence.push(annotated, self.fps or 10.0)
+            self._handle_event(ev, res, t)
         if self.counters["frames"] % 30 == 0:
             self.save_session()
         return annotated
 
     def _save_unknown_objects(self, frame, res, t) -> None:
-        """Save one review image per UNKNOWN OBJECT track (after it has been seen for 1 s)."""
-        if not self.save_unknown or not res.unknown:
+        """One review image per UNKNOWN OBJECT that lies somewhere on its own for >= 1 s.
+        Never while it is held, near a hand, or overlapping a person (no photos of people holding things)."""
+        if not settings.action.save_unknown_images or not res.unknown:
             return
+        states = self.analyzer.objects
         for d in res.unknown:
             if d.track_id is None or d.track_id in self._unknown_saved:
+                continue
+            o = states.get(d.track_id)
+            near_person = any(_near(d.bbox, p.bbox, 0.0) for p in res.persons)
+            if near_person or (o is not None and o.state.value != "OBJECT_DETECTED") or d.visibility == "LOW":
+                self._unknown_first.pop(d.track_id, None)
                 continue
             first = self._unknown_first.setdefault(d.track_id, t)
             if t - first < 1.0:
@@ -169,20 +202,50 @@ class Pipeline:
             inc_svc.save_unknown_object(self.session_id, d, img, frame, self.db_path,
                                         root=self.evidence.root / "unknown")
 
-    def _handle_event(self, ev, raw, annotated, res, t) -> None:
+    def _record_disposal(self, ev, d: dict, t: float) -> None:
+        if not self.create_incidents:
+            return
+        o = self.analyzer.objects.get(ev.object_track_id)
+        if o is not None and o.kind == "item":
+            return                       # a phone / book going into a bin is not waste disposal
+        did = f"DSP-{datetime.now():%Y%m%d-%H%M%S}-{ev.object_ref}"
+        metadata = {"disposal_id": did, "event": d, "session_id": self.session_id,
+                    "state_timeline": [e for e in list(self.analyzer.log) if e["object"] == ev.object_ref][-40:],
+                    "bin_zones": self.analyzer.bin_zones,
+                    "note": "Proper waste disposal is a positive event. It is stored separately from incidents "
+                            "and can never produce a fine."}
+        evid = self.evidence.capture_event(
+            f"disposals/{did}", {"t": t, "t_release": ev.t_release or ev.t, "person_bbox": None,
+                                 "object_bbox": ev.object_bbox, "person_ref": ev.person_ref,
+                                 "object_ref": ev.object_ref, "object_label": ev.object_label},
+            metadata, self.fps or 10.0,
+            on_done=lambda i, clip, post: inc_svc.set_disposal_clip(did, clip, self.db_path))
+        d["object_material"] = ev.material or (o.material if o else "")
+        inc_svc.record_disposal(d, evid, self.session_id, self.db_path, disposal_id=did)
+        self.disposal_ids.append(did)
+
+    def _handle_event(self, ev, res, t) -> None:
         d = ev.to_dict()
         d["event_time"] = datetime.fromtimestamp(t).isoformat(timespec="seconds")
         self.events.append(d)
-        log.info("Action event: %s", d)
+        log.info("Action event: %s %s %s", ev.state.value, ev.object_ref, ev.resolution or "")
         if ev.state == EventState.RESOLUTION:
             if ev.incident_id and self.create_incidents:
                 inc_svc.set_resolution(ev.incident_id, ev.resolution, ev.reasons, ev.person_ref, self.db_path)
             return
-        if ev.state == EventState.DISPOSED_IN_BIN:
-            return          # proper disposal: logged in events, never an incident
+        if ev.state in (EventState.DISPOSED_IN_DUSTBIN, EventState.DISPOSAL_UNVERIFIED):
+            self._record_disposal(ev, d, t)  # positive / informational record - never an incident or fine
+            return
+        if ev.state not in INCIDENT_STATES:
+            return
+        o = self.analyzer.objects.get(ev.object_track_id)
+        kind = o.kind if o is not None else "waste"
+        if kind == "item":
+            log.info("Non-waste object %s dropped - logged, no incident", ev.object_ref)
+            return
         if not self.create_incidents:
             return
-        if ev.state == EventState.UNCERTAIN and not settings.action.report_uncertain:
+        if ev.state != EventState.SUSPECTED_LITTERING and not settings.action.report_uncertain:
             return
         if t - self.last_incident_t < settings.evidence.cooldown_s:
             log.info("Event suppressed by incident cooldown")
@@ -191,36 +254,38 @@ class Pipeline:
         iid = new_incident_id()
         metadata = {
             "incident_id": iid, "event": d, "session_id": self.session_id,
-            "detections": [x.to_dict() for x in res.detections],
-            "object_trajectory": [vars(o) for o in self.analyzer.objects[ev.object_track_id].history]
-            if ev.object_track_id in self.analyzer.objects else [],
+            "detections_at_decision": [x.to_dict() for x in res.detections],
+            "state_timeline": [e for e in list(self.analyzer.log) if e["object"] == ev.object_ref][-40:],
+            "object_trajectory_bottom_centre": [(round(h.t, 2), round(h.bx), round(h.by)) for h in o.history]
+            if o is not None else [],
+            "ground_polygon": self.ground.polygon,
             "model": self.detector.describe(), "thresholds": vars(settings.action),
             "disclaimer": "Person track IDs are temporary and anonymous. No facial recognition is used. "
                           "Association with a person is a possibility that requires administrator verification.",
         }
-        when = datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
-        person_img = object_img = None
-        if ev.person_track_id in self._person_crops:
-            pt, img, ref = self._person_crops[ev.person_track_id]
-            seen = "at event time" if abs(pt - t) < 0.5 else \
-                f"last seen {datetime.fromtimestamp(pt).strftime('%H:%M:%S')}"
-            person_img = label_crop(img, f"Person {ref} (tracking ID - identity unknown)", f"{when} - {seen}")
-        if ev.object_track_id in self._object_crops:
-            ot, img, ref = self._object_crops[ev.object_track_id]
-            object_img = label_crop(img, f"Object {ref} - {ev.object_label}", when)
-        evid = self.evidence.capture(
-            iid, stamp(annotated.copy(), f"{iid}  {when}"), raw, metadata, self.fps or 10.0,
-            on_clip_done=lambda i, p: inc_svc.set_clip_path(i, p, self.db_path),
-            person_img=person_img, object_img=object_img,
-        )
-        d["observe_until"] = datetime.fromtimestamp(t + settings.action.observe_seconds).isoformat(timespec="seconds")
-        d["object_material"] = next((x.material for x in res.detections if x.track_id == ev.object_track_id),
-                                    "OTHER_WASTE")
+        evid = self.evidence.capture_event(
+            iid, {"t": t, "t_release": ev.t_release, "person_bbox": ev.person_bbox, "object_bbox": ev.object_bbox,
+                  "person_ref": ev.person_ref, "object_ref": ev.object_ref, "object_label": ev.object_label},
+            metadata, self.fps or 10.0,
+            on_done=lambda i, clip, post: inc_svc.set_post_evidence(i, clip, post, self.db_path))
+        d["observe_until"] = datetime.fromtimestamp(t + settings.action.observe_seconds).isoformat(timespec="seconds") \
+            if o is not None and o.observing else None
+        d["object_material"] = ev.material or (o.material if o else "OTHER_WASTE")
         inc_svc.create_incident(d, evid, self.session_id, self.db_path, incident_id=iid)
         self.incident_ids.append(iid)
-        o = self.analyzer.objects.get(ev.object_track_id)
         if o is not None:
             o.incident_id = iid
+
+
+def load_bin_zones() -> list:
+    """Admin-calibrated fixed dustbin zones (normalised x1, y1, x2, y2) from app_settings."""
+    import json
+    from database.db import get_setting
+    try:
+        zones = json.loads(get_setting("bin_zones", "[]") or "[]")
+        return [tuple(float(v) for v in z) for z in zones if len(z) == 4]
+    except (ValueError, TypeError):
+        return []
 
 
 def current_detector_mode() -> str:
@@ -244,6 +309,7 @@ class MonitorService:
         self.loading = False
         self.detector: Detector | None = None
         self.pipeline: Pipeline | None = None
+        self.hands = None
 
     def start(self) -> None:
         if self.running or self.loading:
@@ -273,8 +339,17 @@ class MonitorService:
             "visible": [d.to_dict() for d in p.last_detections] if p else [],
             "unique_waste": len(p.waste_ids) if p else 0, "events": list(p.events[-10:]) if p else [],
             "incidents": list(p.incident_ids) if p else [],
+            "disposals": list(p.disposal_ids) if p else [],
             "model": self.detector.describe() if self.detector else None,
             "latency_ms": round(sum(p.latencies) / len(p.latencies), 1) if p and p.latencies else None,
+            "hand_latency_ms": round(sum(p.hand_latencies) / len(p.hand_latencies), 1)
+            if p and p.hand_latencies else None,
+            "hands_available": bool(p and p.hand_tracker and p.hand_tracker.available),
+            "hands_in_view": len(p.last_hands) if p else 0,
+            "classifier_latency_ms": (round(sum(self.detector.identifier.latencies) /
+                                            len(self.detector.identifier.latencies), 1)
+                                      if self.detector and getattr(self.detector, "identifier", None)
+                                      and self.detector.identifier.latencies else None),
         }
 
     def _run(self) -> None:
@@ -286,8 +361,15 @@ class MonitorService:
             if self.detector is None or self.detector.mode != mode:
                 self.detector = None
                 self.detector = Detector(mode=mode)   # models are cached: switching back is fast
+            if self.detector.identifier is None:
+                from ai.identify import build_identifier
+                self.detector.identifier = build_identifier(self.detector.taxonomy)   # CLIP loaded once
             cam.open()
-            self.pipeline = Pipeline(self.detector)
+            if getattr(self, "hands", None) is None:
+                from ai.hands import HandTracker
+                self.hands = HandTracker()          # loaded once; None-safe if MediaPipe is missing
+            self.pipeline = Pipeline(self.detector, hand_tracker=self.hands, ground=GroundZone.from_settings(),
+                                     bin_zones=load_bin_zones())
             self.pipeline.start_session()
             self.running, self.loading = True, False
             while not self._stop.is_set():

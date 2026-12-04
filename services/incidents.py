@@ -48,8 +48,9 @@ def create_incident(event: dict, evidence: dict, session_id: int | None = None, 
             """INSERT INTO incidents(id, created_at, event_time, detection_category, object_category,
                    object_track_id, object_ref, person_track_id, person_ref, association_conf, confidence,
                    activity, reasons, screenshot_path, frame_path, person_photo_path, object_photo_path,
-                   clip_path, metadata_path, session_id, object_material, observe_until, resolution)
-               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   clip_path, metadata_path, session_id, object_material, observe_until, resolution,
+                   pre_event_path, release_path, ground_path)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
             (iid, now_iso(), event.get("event_time", now_iso()), event["state"], event["object_label"],
              event.get("object_track_id"), event.get("object_ref"), event.get("person_track_id"),
              event.get("person_ref"), event.get("association_conf"), event["confidence"],
@@ -57,7 +58,8 @@ def create_incident(event: dict, evidence: dict, session_id: int | None = None, 
              evidence.get("screenshot_path"), evidence.get("frame_path"), evidence.get("person_photo_path"),
              evidence.get("object_photo_path"), None, evidence.get("metadata_path"), session_id,
              event.get("object_material"), event.get("observe_until"),
-             "OBSERVING" if event.get("observe_until") else None),
+             "OBSERVING" if event.get("observe_until") else None,
+             evidence.get("pre_event_path"), evidence.get("release_path"), evidence.get("ground_path")),
         )
         if session_id:
             conn.execute("UPDATE monitor_sessions SET incidents = incidents + 1 WHERE id=?", (session_id,))
@@ -70,9 +72,12 @@ def describe_activity(event: dict) -> str:
     """Short human-readable action classification stored with the incident."""
     st = event.get("state")
     if st == "SUSPECTED_LITTERING":
-        base = "Suspected littering: carried, dropped, left on the ground"
+        base = "Suspected littering: held, released, fell, settled on the ground"
+    elif st == "UNKNOWN_PERSON":
+        base = "Object fell and landed - UNKNOWN PERSON (nobody visible)"
     elif st == "UNCERTAIN":
-        base = "Uncertain: possible drop, evidence insufficient"
+        weak = next((r for r in event.get("reasons", []) if r.startswith("UNCERTAIN:")), "")
+        base = "Uncertain drop - " + (weak[len("UNCERTAIN: "):] if weak else "evidence insufficient")
     else:
         base = str(st)
     if event.get("walked_away"):
@@ -93,6 +98,9 @@ RESOLUTION_TEXT = {
     "DISPOSED_IN_BIN": "Disposed in dustbin",
     "OBJECT_LOST": "Object left view - outcome unknown",
     "PICKED_UP": "Picked up by a tracked person (who dropped it is unknown)",
+    "OBJECT_PICKED_UP": "Picked up by a tracked person (who dropped it is unknown)",
+    "CLEANED_BY_OTHER_PERSON": "Cleaned up by another person",
+    "DISPOSED_IN_DUSTBIN": "Disposed in dustbin",
     None: "-",
 }
 
@@ -114,6 +122,12 @@ def student_display(inc: dict) -> tuple[str, str]:
     if inc.get("assigned_student_id"):
         return inc.get("student_name") or "?", inc.get("student_usn") or "?"
     return "Unknown Student", "Not available"
+
+
+def set_post_evidence(incident_id: str, clip_path: str, post_path: str, db_path=None) -> None:
+    with connect(db_path) as conn:
+        conn.execute("UPDATE incidents SET clip_path=?, post_event_path=? WHERE id=?",
+                     (clip_path, post_path, incident_id))
 
 
 def set_clip_path(incident_id: str, clip_path: str, db_path=None) -> None:
@@ -225,6 +239,83 @@ def mark_cleaned_by_other(incident_id: str, admin: str, notes: str = "", db_path
 
 
 # ----------------------------------------------------------------- fines
+NO_FINE_RESOLUTIONS = {
+    "DISPOSED_IN_DUSTBIN": "the AI saw the object being put into a dustbin (proper disposal)",
+    "PROPER_WASTE_DISPOSAL": "the AI saw the object being put into a dustbin (proper disposal)",
+    "CLEANED_BY_OTHER_PERSON": "the AI saw another person clean it up",
+    "CLEANED_BY_OTHER": "the AI saw another person clean it up",
+    "SELF_CORRECTED": "the AI saw the person pick their own object back up",
+    "OBJECT_PICKED_UP": "the AI saw the object being picked up",
+    "PICKED_UP": "the AI saw the object being picked up",
+}
+
+
+def fine_block_reason(inc: dict) -> str | None:
+    """Backend rule deciding whether an incident may EVER be fined (mirrored by a DB trigger).
+    Returns None when a fine is allowed, else the reason it is refused."""
+    if inc.get("status") != "CONFIRMED":
+        return "Only administrator-confirmed incidents can generate fines"
+    if inc.get("detection_category") != "SUSPECTED_LITTERING":
+        return (f"No fine for a {inc.get('detection_category')} event - only incidents the AI classified as "
+                "SUSPECTED_LITTERING (complete drop evidence) can be fined")
+    if inc.get("resolution") in NO_FINE_RESOLUTIONS:
+        return "No fine: " + NO_FINE_RESOLUTIONS[inc["resolution"]]
+    if not inc.get("assigned_student_id"):
+        return "Associate a student with this incident before issuing a fine"
+    return None
+
+
+def is_disposal_id(any_id: str, db_path=None) -> bool:
+    with connect(db_path) as conn:
+        return conn.execute("SELECT 1 FROM disposal_events WHERE id=?", (any_id,)).fetchone() is not None
+
+
+# ------------------------------------------------------- proper disposal (positive events)
+def record_disposal(ev: dict, evidence: dict, session_id=None, db_path=None, disposal_id: str | None = None) -> str:
+    """Store a dustbin-disposal event in its OWN table. Never creates an incident or a fine."""
+    did = disposal_id or f"DSP-{datetime.now():%Y%m%d-%H%M%S}-{secrets.token_hex(3).upper()}"
+    verified = bool(ev.get("verified"))
+    with connect(db_path) as conn:
+        cur = conn.execute(
+            """INSERT OR IGNORE INTO disposal_events(id, created_at, event_time, status, classification, method,
+                   object_category, object_material, object_ref, person_ref, bin_ref, is_cleanup,
+                   related_incident_id, reasons, screenshot_path, release_path, clip_path, metadata_path, session_id)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (did, now_iso(), ev.get("event_time", now_iso()), "VERIFIED" if verified else "UNVERIFIED",
+             "PROPER_WASTE_DISPOSAL" if verified else "DISPOSAL_UNVERIFIED", ev.get("method"),
+             ev.get("object_label"), ev.get("object_material"), ev.get("object_ref"), ev.get("person_ref"),
+             ev.get("bin_ref"), int(bool(ev.get("is_cleanup"))), ev.get("incident_id"),
+             json.dumps(ev.get("reasons", [])), evidence.get("screenshot_path"), evidence.get("release_path"),
+             evidence.get("clip_path"), evidence.get("metadata_path"), session_id))
+        if cur.rowcount == 0:
+            return did                     # duplicate - already recorded
+        audit(conn, "ai-pipeline", "DISPOSAL_RECORDED", did,
+              {"verified": verified, "related_incident": ev.get("incident_id")})
+        if verified and ev.get("incident_id"):
+            # the littered object ended up in a bin: the incident can no longer be fined
+            r = conn.execute("SELECT resolution FROM incidents WHERE id=?", (ev["incident_id"],)).fetchone()
+            if r and r["resolution"] not in ("SELF_CORRECTED", "CLEANED_BY_OTHER_PERSON", "CLEANED_BY_OTHER"):
+                conn.execute("UPDATE incidents SET resolution='DISPOSED_IN_DUSTBIN', resolution_at=?, "
+                             "resolution_notes=? WHERE id=?",
+                             (now_iso(), f"object later put into the dustbin ({did})", ev["incident_id"]))
+    log.info("Disposal %s recorded (%s)", did, "VERIFIED" if verified else "UNVERIFIED")
+    return did
+
+
+def set_disposal_clip(disposal_id: str, clip_path: str, db_path=None) -> None:
+    with connect(db_path) as conn:
+        conn.execute("UPDATE disposal_events SET clip_path=? WHERE id=?", (clip_path, disposal_id))
+
+
+def list_disposals(status: str | None = None, db_path=None) -> list[dict]:
+    sql = "SELECT * FROM disposal_events"
+    params: tuple = ()
+    if status:
+        sql += " WHERE status=?"
+        params = (status,)
+    with connect(db_path) as conn:
+        return rows(conn, sql + " ORDER BY event_time DESC", params)
+
 def current_fine_amount(db_path=None) -> float:
     return float(get_setting("fine_amount", str(settings.fine.default_amount), db_path))
 
@@ -236,13 +327,14 @@ def issue_fine(incident_id: str, amount: float, admin: str, db_path=None) -> dic
     fc = settings.fine
     if not (fc.min_amount <= amount <= fc.max_amount):
         raise ValueError(f"Fine must be between {fc.min_amount:.0f} and {fc.max_amount:.0f} {fc.currency}")
+    if is_disposal_id(incident_id, db_path):
+        raise AccessDenied("Proper waste disposal events can never be fined")
     inc = get_incident(incident_id, db_path)
     if not inc:
         raise ValueError("Incident not found")
-    if inc["status"] != "CONFIRMED":
-        raise AccessDenied("Only administrator-confirmed incidents can generate fines")
-    if not inc["assigned_student_id"]:
-        raise AccessDenied("Associate a student with this incident before issuing a fine")
+    reason = fine_block_reason(inc)
+    if reason:
+        raise AccessDenied(reason)
     receipt_no = f"DEMO-RCPT-{datetime.now():%Y%m%d}-{secrets.token_hex(3).upper()}"
     with connect(db_path) as conn:
         conn.execute(
@@ -328,6 +420,9 @@ def stats(db_path=None) -> dict:
             "self_corrected": q("SELECT COUNT(*) FROM incidents WHERE status='SELF_CORRECTED'"),
             "cleaned_by_other": q("SELECT COUNT(*) FROM incidents WHERE status='CLEANED_BY_OTHER'"),
             "unknown_objects": q("SELECT COUNT(*) FROM unknown_objects"),
+            "disposals_verified": q("SELECT COUNT(*) FROM disposal_events WHERE status='VERIFIED'"),
+            "disposals_unverified": q("SELECT COUNT(*) FROM disposal_events WHERE status='UNVERIFIED'"),
+            "disposals_cleanup": q("SELECT COUNT(*) FROM disposal_events WHERE status='VERIFIED' AND is_cleanup=1"),
             "fines": q("SELECT COUNT(*) FROM fines"),
             "fines_total": q("SELECT COALESCE(SUM(amount),0) FROM fines"),
             "fines_paid": q("SELECT COUNT(*) FROM fines WHERE status='PAID_SIMULATED'"),

@@ -53,7 +53,7 @@ def test_admin_requires_login(tmpdb):
     at.text_input[1].input("admin@123")
     at.button[0].click().run()
     _no_errors(at)
-    assert len(at.tabs) == 5
+    assert len(at.tabs) == 6
 
 
 def _btn(at, text):
@@ -122,3 +122,19 @@ def test_test_lab_renders_for_admin_only(tmpdb):
     _no_errors(at)
     rec = _btn(at, "Start recording")
     assert rec.disabled                       # camera is not running in the test
+
+
+def test_admin_fine_button_hidden_for_disposed_incident(tmpdb):
+    iid = _fixture_incident()
+    s1 = svc.list_students()[0]
+    svc.confirm_incident(iid, "admin")
+    svc.associate_student(iid, s1["id"], "admin")
+    svc.record_disposal({"verified": True, "method": "ENTERED_BIN_OPENING", "object_label": "plastic bottle",
+                         "object_ref": "W-009", "incident_id": iid, "reasons": ["fixture"]}, {})
+    at = AppTest.from_file(str(PAGES / "admin.py"), default_timeout=60)
+    at.session_state["admin_user"] = "admin"
+    at.session_state["sel_inc"] = iid
+    at.run()
+    _no_errors(at)
+    assert not any("Generate DEMO fine" in b.label for b in at.button)
+    assert any("Fine not possible" in w.value for w in at.warning)

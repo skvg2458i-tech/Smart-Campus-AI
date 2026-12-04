@@ -104,8 +104,9 @@ class ModelConfig:
     thresholds = {
         "coco":   {"person": 0.40, "waste": 0.25, "item": 0.35, "bin": 0.30, "unknown": 1.01},
         "custom": {"person": 0.40, "waste": 0.25, "item": 0.35, "bin": 0.30, "unknown": 1.01},
-        # open-vocabulary scores run lower; waste NAMES need more evidence than everyday objects
-        "world":  {"person": 0.30, "waste": 0.30, "item": 0.20, "bin": 0.20, "unknown": 0.15},
+        # open-vocabulary scores run lower. Waste and everyday-object names need the SAME evidence:
+        # an asymmetric threshold made unsure close-up objects default to NON-WASTE (bug, fixed).
+        "world":  {"person": 0.30, "waste": 0.28, "item": 0.28, "bin": 0.25, "unknown": 0.15},
     }
     # Confirmed tracks survive weaker frames (hand occlusion / motion blur) down to:
     keep_conf: float = _env("KEEP_CONF", 0.10, float)
@@ -113,6 +114,10 @@ class ModelConfig:
     # World mode: an object the detector localises but cannot name confidently becomes UNKNOWN OBJECT.
     unknown_enabled: bool = _env("UNKNOWN_OBJECTS", True, bool)
     unknown_min_area: float = 0.002      # fraction of frame area; smaller unknown boxes are ignored
+    # Visibility (object recognition): these only lower certainty, never change the category.
+    edge_margin_px: int = 3              # box touching the frame edge -> "cut off"
+    too_close_area: float = 0.35         # informational only: a CLOSE but sharp, uncut object is still named
+    blur_threshold: float = 35.0         # Laplacian variance of the 128x128 crop below this -> "blurred"
     device: str = _env("DEVICE", _auto_device())
     iou: float = 0.5
 
@@ -136,38 +141,48 @@ class ModelConfig:
 
 @dataclass
 class ActionConfig:
-    """Thresholds for the temporal littering-action baseline (see ai/action_analysis.py).
-
-    Distances are normalised by the associated person's bounding-box height so
-    they are roughly independent of how far the person is from the camera.
-    """
-    near_margin: float = 0.10            # expand person box by this fraction when testing "near"
-    carry_min_seconds: float = 0.6       # object must move with one person at least this long
-    carry_min_motion: float = 0.12       # ...and travel at least this far (x person height)
-    separation_thr: float = 0.35         # object-to-person gap that counts as "separated"
-    descent_thr: float = 0.15            # downward object movement (x person height)
-    descent_window_s: float = 1.0
-    stationary_seconds: float = 1.0      # object must stay still this long after the drop
-    stationary_tol: float = 0.015        # max movement while "still" (fraction of frame height)
-    ground_zone: float = 0.55            # object bottom below this fraction of frame height = ground proxy
-    lost_timeout_s: float = 2.0          # possible drop + object lost this long -> uncertain
-    crowd_radius: float = 0.6            # other people this close at drop time -> ambiguous association
-    report_uncertain: bool = True        # create incident records for UNCERTAIN events too
-    observe_seconds: float = _env("OBSERVE_SECONDS", 60.0, float)  # watch period after a suspected drop
-    bin_margin: float = 0.15             # expand dustbin boxes by this fraction for "at the bin"
-    report_unattributed: bool = True     # object appears on the ground with no carrier seen -> UNCERTAIN
-    warmup_s: float = 10.0               # objects already there in the first seconds are not "new"
-    unattributed_person_window_s: float = 5.0
-    unattributed_min_age_s: float = 3.0     # ...and must have been seen (still) at least this long
+    """Thresholds for action recognition (ai/action_analysis.py). Distances in *hand sizes*
+    are relative to the detected hand; distances in *H* are fractions of the frame height."""
+    # --- hand / object association
+    hand_near: float = 0.6               # object within 0.6 hand sizes of a palm = "in the hand"
+    held_min_s: float = 0.3              # in hand this long -> OBJECT_HELD
+    carry_motion: float = 0.06           # held object moved >= 6 % of H in 1 s -> OBJECT_CARRIED
+    near_margin: float = 0.10            # person-box margin used only when no hand is visible
+    # --- release / fall / ground
+    release_min_s: float = 0.25          # out of the hand at least this long ...
+    release_gap: float = 1.2             # ... and >= 1.2 hand sizes away from the holding hand
+    hand_lost_timeout_s: float = 1.5     # held object, hand vanished, object still -> put down unseen (no event)
+    fall_speed: float = 0.25             # downward speed of the bottom-centre, H per second
+    fall_min: float = 0.06               # total descent after release, H
+    settle_s: float = 0.8                # stationary this long = settled
+    stationary_tol: float = 0.015        # max movement while "still" (H)
+    pickup_lift: float = 0.04            # object lifted this much while in a hand = picked up (H)
+    crowd_hand_gap: float = 2.0          # another person's hand this close at release = ambiguous
+    # --- bookkeeping
+    lost_timeout_s: float = 1.5
     track_forget_s: float = 5.0
+    unknown_person_window_s: float = 2.0  # no person seen this long before a fall -> UNKNOWN_PERSON
+    observe_seconds: float = _env("OBSERVE_SECONDS", 60.0, float)  # watch period after an incident
+    bin_margin: float = 0.15             # (legacy, unused) - disposal now needs verified entry, see below
+    bin_memory_s: float = 120.0          # a detected dustbin is remembered this long (people stand in front of it)
+    bin_opening_above: float = 0.35      # opening band: from 35 % of the bin height ABOVE its rim ...
+    bin_opening_below: float = 0.35      # ... to 35 % below the rim
+    bin_inset: float = 0.10              # "inside the bin" = bin box shrunk by 10 % on every side
+    disposal_confirm_s: float = 1.5      # vanished through the opening and not back within this time = disposed
+    report_uncertain: bool = True        # create incident records for UNCERTAIN / UNKNOWN_PERSON too
+    report_lost_falls: bool = True       # released + falling + left view -> UNCERTAIN (ground not seen)
+    ground_zone: float = 0.55            # default ground polygon = frame below this line (Admin can redraw)
+    save_unknown_images: bool = True     # review image for UNKNOWN objects - never while held / near a hand
 
 
 @dataclass
 class EvidenceConfig:
-    pre_seconds: float = 3.0
-    post_seconds: float = 3.0
+    buffer_seconds: float = 12.0         # circular in-memory frame buffer (JPEG-compressed)
+    buffer_jpeg_quality: int = 80
+    pre_seconds: float = 2.0             # pre-event frame / clip start: this long before the release
+    post_seconds: float = 3.0            # post-event frame / clip end: this long after ground contact
     jpeg_quality: int = 90
-    cooldown_s: float = 8.0              # minimum time between two incidents
+    cooldown_s: float = 3.0              # minimum time between two incidents (one-per-cycle is enforced per object)
 
 
 @dataclass
@@ -179,9 +194,35 @@ class FineConfig:
 
 
 @dataclass
+class IdentifyConfig:
+    """Stage-2 object identification (ai/identify.py): CLIP crop classifier + track label fusion."""
+    classifier: str = _env("CLASSIFIER", "clip")         # "clip" | "none" (fall back to the detector's label)
+    # Official OpenAI CLIP ViT-B/32 weights (SHA-256 40d36571...), stored locally - see README.
+    weights: str = _env("CLIP_WEIGHTS", str(BASE_DIR / "weights" / "clip" / "ViT-B-32.pt"))
+    device: str = _env("CLIP_DEVICE", "auto")            # auto = CUDA if available, else CPU
+    input_size: int = 224                                 # CLIP ViT-B/32 input (fixed by the model)
+    min_prob: float = _env("CLIP_MIN_PROB", 0.40, float)  # best label below this -> UNKNOWN OBJECT
+    margin: float = _env("CLIP_MARGIN", 0.15, float)      # best - second below this -> UNKNOWN (ambiguous)
+    background_max: float = 0.50                          # hand/face/wall/floor/blur classes above this -> UNKNOWN
+    min_crop_px: int = 28                                 # shorter crop side below this -> LOW VISIBILITY
+    edge_margin_px: int = 3                               # crop touching the frame edge -> LOW VISIBILITY
+    blur_threshold: float = 35.0                          # Laplacian variance below this -> LOW VISIBILITY
+    classify_every_s: float = _env("CLASSIFY_EVERY_S", 0.6, float)  # per track (CPU: ~100-150 ms per crop)
+    max_crops_per_frame: int = _env("MAX_CROPS_PER_FRAME", 2, int)
+    asynchronous: bool = True                             # classify in a background thread (live loop never waits)
+    # track label fusion
+    window_s: float = 3.0                                 # only observations from the last 3 s count
+    half_life_s: float = 1.0                              # older observations weigh less
+    min_clear_obs: int = 2                                # a name needs >= 2 clear recent views
+    min_share: float = 0.65                               # ... and >= 65 % of the recent (time-weighted) clear evidence
+    detector_name_conf: float = 0.30                      # fallback (no classifier): detector label confidence
+
+
+@dataclass
 class Settings:
     camera: CameraConfig = field(default_factory=CameraConfig)
     model: ModelConfig = field(default_factory=ModelConfig)
+    identify: IdentifyConfig = field(default_factory=IdentifyConfig)
     action: ActionConfig = field(default_factory=ActionConfig)
     evidence: EvidenceConfig = field(default_factory=EvidenceConfig)
     fine: FineConfig = field(default_factory=FineConfig)

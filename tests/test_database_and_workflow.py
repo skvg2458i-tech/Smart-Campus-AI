@@ -104,22 +104,28 @@ def test_receipt_is_labelled_demonstration_only(db, tmp_path):
     assert f"evidence/{iid}/" in text            # evidence reference on the receipt
 
 
-def test_evidence_clip_contains_pre_and_post_frames(tmp_path):
+def test_event_evidence_package_from_ring_buffer(tmp_path):
     rec = EvidenceRecorder(root=tmp_path)
+    for i in range(60):                                  # 6 s of frames in memory, nothing on disk yet
+        rec.push(np.full((240, 320, 3), i * 4, np.uint8), fps=10, t=100 + i / 10, raw=np.zeros((240, 320, 3), np.uint8))
+    assert list(tmp_path.iterdir()) == []                # buffering never writes files
     done = {}
-    for i in range(40):                      # pre-event frames
-        rec.push(np.full((240, 320, 3), i * 5, np.uint8), fps=10)
-    out = rec.capture("INC-TEST", np.zeros((240, 320, 3), np.uint8), np.zeros((240, 320, 3), np.uint8),
-                      {"k": 1}, fps=10, on_clip_done=lambda i, p: done.setdefault(i, p))
-    for i in range(30):                      # post-event frames
-        rec.push(np.full((240, 320, 3), 200, np.uint8), fps=10)
+    out = rec.capture_event("INC-TEST", {"t": 105.9, "t_release": 104.5, "person_bbox": (10, 10, 120, 230),
+                                         "object_bbox": (200, 180, 230, 230), "person_ref": "P-001",
+                                         "object_ref": "W-001", "object_label": "plastic bottle"},
+                            {"k": 1}, fps=10, on_done=lambda i, clip, post: done.setdefault(i, (clip, post)))
+    for i in range(60, 100):                             # post-event frames
+        rec.push(np.full((240, 320, 3), 200, np.uint8), fps=10, t=100 + i / 10)
     rec.flush()
-    assert Path(out["screenshot_path"]).exists() and Path(out["metadata_path"]).exists()
-    assert "INC-TEST" in done
-    cap = cv2.VideoCapture(done["INC-TEST"])
+    for key in ("pre_event_path", "release_path", "ground_path", "frame_path", "person_photo_path",
+                "object_photo_path", "metadata_path"):
+        assert out[key] and Path(out[key]).exists(), key
+    clip, post = done["INC-TEST"]
+    assert Path(post).exists()
+    cap = cv2.VideoCapture(clip)
     n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     cap.release()
-    assert n >= 50   # ~3 s pre + 3 s post at 10 fps
+    assert n >= 40          # from 2 s before the release to 3 s after ground contact at 10 fps
 
 
 def test_write_clip_is_h264(tmp_path):
@@ -156,9 +162,14 @@ def test_migration_from_v1_keeps_data(tmp_path):
     v1 = dbm.SCHEMA.replace("    session_id           INTEGER REFERENCES monitor_sessions(id)\n);",
                             "    session_id           INTEGER REFERENCES monitor_sessions(id),\n"
                             "    CHECK (status != 'CONFIRMED' OR assigned_student_id IS NOT NULL)\n);")
+    # strip the newer columns from the incidents table only (other tables keep theirs)
+    a = v1.index("CREATE TABLE IF NOT EXISTS incidents (")
+    b = v1.index(");", a) + 2
+    inc = v1[a:b]
     for col in ("object_ref", "person_ref", "activity", "frame_path", "person_photo_path", "object_photo_path",
                 "student_assigned_by", "student_assigned_at"):
-        v1 = "\n".join(l for l in v1.splitlines() if not l.strip().startswith(col + " "))
+        inc = "\n".join(l for l in inc.splitlines() if not l.strip().startswith(col + " "))
+    v1 = v1[:a] + inc + v1[b:]
     c = sqlite3.connect(p)
     c.executescript(v1)
     c.execute("INSERT INTO incidents(id,created_at,event_time,detection_category,object_category,confidence)"
@@ -166,7 +177,7 @@ def test_migration_from_v1_keeps_data(tmp_path):
     c.commit(); c.close()
     dbm.init_db(p)
     with connect(p) as c:
-        assert c.execute("PRAGMA user_version").fetchone()[0] == 3
+        assert c.execute("PRAGMA user_version").fetchone()[0] == 5
         assert c.execute("SELECT id FROM incidents").fetchall()[0][0] == "INC-V1"
         c.execute("UPDATE incidents SET status='CONFIRMED' WHERE id='INC-V1'")   # allowed without a student now
-    assert list((tmp_path / "backups").glob("old_*_pre_v3.db"))
+    assert list((tmp_path / "backups").glob("old_*_pre_v5.db"))

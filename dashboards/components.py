@@ -75,9 +75,18 @@ def live_stats(snap: dict) -> None:
     st.caption(f"Other objects: {other['item']} · dustbins: {other['bin']} · unknown: {other['unknown']}")
     st.metric("Incidents this session", len(snap["incidents"]))
     m = snap.get("model")
+    if m and m.get("classifier"):
+        st.caption(f"**Crop classifier:** {m['classifier']}"
+                   + (f" · {snap['classifier_latency_ms']} ms per batch" if snap.get("classifier_latency_ms") else ""))
     if m:
         st.caption(f"**Model:** {m['model']} ({m['mode']}) · {m['device']} · input {m['imgsz']} px"
                    + (f" · inference {snap['latency_ms']} ms" if snap.get("latency_ms") else ""))
+    if snap.get("hands_available"):
+        st.caption(f"✋ Hands in view: {snap.get('hands_in_view', 0)}"
+                   + (f" · hand model {snap['hand_latency_ms']} ms" if snap.get("hand_latency_ms") else "")
+                   + " (runs only when an object is near a person)")
+    elif snap.get("running"):
+        st.caption("✋ Hand tracking unavailable - held/released is UNCERTAIN, no SUSPECTED events")
     st.caption(f"Detection status: {snap['status']}")
 
 
@@ -89,15 +98,22 @@ def detections_table(snap: dict) -> None:
         return
     rows = []
     for d in vis:
-        o = objs.get(d["ref"] or "", {}) if d["category"] == "waste" else {}
+        o = objs.get(d["ref"] or "", {}) if d["category"] in ("waste", "item", "unknown") else {}
         status = d.get("waste_status", "")
-        if d["category"] == "waste" and o.get("activity") in ("CARRIED", "PICKED_UP"):
-            status = "IN USE (carried - not litter)"
+        if o.get("state") in ("OBJECT_HELD", "OBJECT_CARRIED"):
+            status = "IN USE (held - not litter)"
         rows.append({
-            "ID": d["ref"] or "-", "object": d["label"], "category": d.get("category_display", d["category"]),
-            "waste status": status, "confidence": d["conf"],
-            "activity": o.get("activity", ""), "state": o.get("state", ""), "carried by": o.get("carrier") or "",
-            "model output": d.get("raw_label", ""),
+            "track ID": d["ref"] or "-",
+            "final label": d["label"] + (f" (or {d['alt_label']}?)" if d.get("alt_label") else ""),
+            "identity": d.get("identity", ""),
+            "classifier label": (f"{d['classifier_label']} {d['classifier_conf']:.2f}"
+                                 if d.get("classifier_label") else ""),
+            "raw detector label": f"{d.get('raw_label', '')} {d['conf']:.2f}",
+            "category": d.get("category_display", d["category"]),
+            "waste status": status,
+            "visibility": "LOW: " + ", ".join(d.get("visibility_reasons", [])) if d.get("visibility") == "LOW" else "OK",
+            "state": o.get("state", ""), "carried by": o.get("carrier") or "",
+            "why": d.get("identity_reason", ""),
         })
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch")
 

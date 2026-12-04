@@ -59,14 +59,15 @@ def evaluate(item: str, pipeline, detector, t0: float, t1: float, operator: str 
     label_frames, material_of, best = Counter(), {}, {}
     for _, dets in frames:
         seen = set()
-        for _ref, label, material, conf in dets:
+        for row in dets:
+            label, material, conf = row[1], row[2], row[3]
             if label == "person":
                 continue
             seen.add(label)
             material_of[label] = material
             best[label] = max(best.get(label, 0.0), conf)
         label_frames.update(seen)
-    hits = sum(1 for _, dets in frames if any(lbl in expected for _r, lbl, _m, _c in dets))
+    hits = sum(1 for _, dets in frames if any(row[1] in expected for row in dets))
     run = {
         "item": item, "expected": ", ".join(expected), "mode": detector.mode, "model": detector.model_name,
         "started_at": datetime.fromtimestamp(t0).isoformat(timespec="seconds"),

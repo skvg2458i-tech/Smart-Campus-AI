@@ -1,48 +1,40 @@
-"""Temporal littering-action analysis (rule-based baseline).
+"""Action recognition (module B): what a person is DOING with an object.
 
-This is NOT a learned action-recognition model. It is an explainable baseline
-that reasons over ByteTrack trajectories of real detections.
+Object recognition (ai/detector.py) says what an object is. This module decides, over
+consecutive frames, whether it is being held, carried, released, falling, lying on the
+ground, picked up or put in a dustbin. A waste-type category alone never makes litter.
 
-Per-object ACTIVITY (what the object is doing right now)
-    STATIONARY            still, nobody carrying it (e.g. a bottle already on the floor)
-    MOVING                moving without being carried (rolling, kicked, mis-tracked)
-    PICKED_UP             a STATIONARY object starts moving with a person
-    CARRIED               moving together with one person
-    MOVING_DOWN           falling / being lowered
-    SEPARATED             a carried object has left its carrier's vicinity
-    STATIONARY_AFTER_MOVE came to rest after being carried
+Per-object states
+    OBJECT_DETECTED    tracked, no hand contact
+    OBJECT_HELD        in a detected hand (MediaPipe) for >= held_min_s
+    OBJECT_CARRIED     held and moving with the hand / person
+    OBJECT_RELEASED    left the hand: out of every hand for >= release_min_s AND >= release_gap
+                       hand sizes from the hand that held it (being *near* a hand is never enough)
+    OBJECT_FALLING     released and its bottom-centre moves down >= fall_speed (H/s)
+    OBJECT_ON_GROUND   bottom-centre inside the calibrated ground polygon and settled
+    AWAITING_ADMIN_REVIEW  an incident was raised; the object is watched for observe_seconds
 
-Per-object EVENT STATE (the littering decision)
-    OBJECT_DETECTED       a tracked waste object, no littering evidence
-    POSSIBLE_DROP         carried, then separated and/or fell while the person did not
-    SUSPECTED_LITTERING   ...then stayed still in the ground zone, away from the person
-    UNCERTAIN             possible drop that can't be resolved (lost from view, came to rest
-                          above the ground zone, several people nearby)
-    AWAITING_VERIFICATION an incident was raised; only an administrator can CONFIRM / REJECT it
-    DISPOSED_IN_BIN       a carried object was put into / dropped at a dustbin (proper disposal,
-                          logged, no incident)
+Events (one per release -> ground cycle; a new cycle needs a new pick-up + release)
+    SUSPECTED_LITTERING  all six pieces of evidence: tracked person + object, prior HAND
+                         association, separation, downward fall, ground region, settled
+    UNCERTAIN            part of the evidence is missing or weak (hand not visible at release,
+                         association only by person box, no fall motion, ground contact not
+                         seen, several people nearby, unknown-category object, low visibility,
+                         or a fall without any observed hand contact = possible accident)
+    UNKNOWN_PERSON       an object fell and landed while no person was visible
+    DISPOSED_IN_DUSTBIN  VERIFIED entry into a dustbin -> PROPER_WASTE_DISPOSAL record, never an
+                         incident or fine. Verified = the object disappears through the bin's OPENING
+                         (top band) while moving down and does not reappear within disposal_confirm_s,
+                         or it comes to rest INSIDE the bin. Passing near / in front of a bin is never
+                         disposal.
+    DISPOSAL_UNVERIFIED  the object vanished at the bin's FRONT / side (occlusion, camera limits):
+                         neither proper disposal nor littering - recorded for information only
+Resolutions after an incident
+    SELF_CORRECTED, CLEANED_BY_OTHER_PERSON, OBJECT_PICKED_UP (dropper unknown),
+    DISPOSED_IN_DUSTBIN, OBJECT_LOST, UNRESOLVED   - informative only, never fines.
 
-Observation period (ActionConfig.observe_seconds, default 60 s)
-    After a suspected drop the object keeps being watched. The incident's resolution becomes
-    SELF_CORRECTED (same person picks it up), CLEANED_BY_OTHER (another person picks it up),
-    DISPOSED_IN_BIN, OBJECT_LOST (left view, outcome unknown) or UNRESOLVED (still lying there
-    when the period ends). Resolutions inform the administrator; they never issue fines.
-
-Unknown person
-    A waste object that appears on the ground (after a warm-up, not seen before at that spot)
-    without any carrying having been observed raises an UNCERTAIN event with NO person
-    association ("person unknown").
-
-Scenario behaviour
-    A walk past an existing bottle  -> never carried -> no event
-    B pick up a bottle              -> PICKED_UP/CARRIED -> no event
-    C carry a bottle                -> CARRIED -> no event
-    D drop a bottle                 -> POSSIBLE_DROP -> SUSPECTED / UNCERTAIN
-    E drop and walk away            -> as D, plus "person walked away" in the reasons
-
-The carrier's temporary ID (P-xxx) is stored as a *possible association* with a
-confidence. Proximity alone never creates an association: the object must
-first be seen moving with that person.
+Holding, carrying, waving an object near the camera, putting it on a table, or lowering it
+in the hand produce NO event and NO evidence.
 """
 from __future__ import annotations
 
@@ -52,53 +44,65 @@ from dataclasses import dataclass, field
 from enum import Enum
 
 from ai.detector import Detection
+from ai.ground import GroundZone
+from ai.hands import Hand
 from config import ActionConfig, settings
 
 
 class EventState(str, Enum):
-    NORMAL = "NORMAL"                        # frame-level: nothing of interest
+    NORMAL = "NORMAL"
     OBJECT_DETECTED = "OBJECT_DETECTED"
-    POSSIBLE_DROP = "POSSIBLE_DROP"
+    OBJECT_HELD = "OBJECT_HELD"
+    OBJECT_CARRIED = "OBJECT_CARRIED"
+    OBJECT_RELEASED = "OBJECT_RELEASED"
+    OBJECT_FALLING = "OBJECT_FALLING"
+    OBJECT_ON_GROUND = "OBJECT_ON_GROUND"
     SUSPECTED_LITTERING = "SUSPECTED_LITTERING"
+    UNKNOWN_PERSON = "UNKNOWN_PERSON"
     UNCERTAIN = "UNCERTAIN"
-    AWAITING_VERIFICATION = "AWAITING_VERIFICATION"
-    DISPOSED_IN_BIN = "DISPOSED_IN_BIN"
-    RESOLUTION = "RESOLUTION"                # outcome of the observation period of an earlier event
-    # Incident outcomes, set by an administrator (stored on the incident, not by the analyser)
-    CONFIRMED = "CONFIRMED"
-    REJECTED = "REJECTED"
+    AWAITING_ADMIN_REVIEW = "AWAITING_ADMIN_REVIEW"
+    DISPOSED_IN_DUSTBIN = "DISPOSED_IN_DUSTBIN"
+    PROPER_WASTE_DISPOSAL = "PROPER_WASTE_DISPOSAL"     # classification of a verified disposal record
+    DISPOSAL_PENDING = "DISPOSAL_PENDING"               # vanished through the bin opening, confirming
+    DISPOSAL_UNVERIFIED = "DISPOSAL_UNVERIFIED"         # vanished at the bin front/side: not confirmed
+    OBJECT_PICKED_UP = "OBJECT_PICKED_UP"
+    SELF_CORRECTED = "SELF_CORRECTED"
+    CLEANED_BY_OTHER_PERSON = "CLEANED_BY_OTHER_PERSON"
+    RESOLUTION = "RESOLUTION"          # event wrapper for a resolution of an earlier incident
+    CONFIRMED = "CONFIRMED"            # set by an administrator
+    REJECTED = "REJECTED"              # set by an administrator
 
 
-class Activity(str, Enum):
-    STATIONARY = "STATIONARY"
-    MOVING = "MOVING"
-    PICKED_UP = "PICKED_UP"
-    CARRIED = "CARRIED"
-    MOVING_DOWN = "MOVING_DOWN"
-    SEPARATED = "SEPARATED"
-    STATIONARY_AFTER_MOVE = "STATIONARY_AFTER_MOVE"
+S = EventState
+INCIDENT_STATES = (S.SUSPECTED_LITTERING, S.UNCERTAIN, S.UNKNOWN_PERSON)
+ANALYSED_KINDS = ("waste", "unknown", "item")
 
 
 @dataclass
 class Obs:
     t: float
+    bx: float          # bottom-centre x
+    by: float          # bottom-centre y
     cx: float
     cy: float
-    bottom: float
     conf: float
+    low_vis: bool
 
 
 @dataclass
 class PersonState:
     track_id: int
     ref: str
-    bbox: tuple[float, float, float, float]
+    bbox: tuple
     last_seen: float
-    history: deque = field(default_factory=lambda: deque(maxlen=120))  # (t, cx, cy, h)
+    boxes: deque = field(default_factory=lambda: deque(maxlen=200))   # (t, bbox)
 
-    @property
-    def height(self) -> float:
-        return max(1.0, self.bbox[3] - self.bbox[1])
+    def bbox_at(self, t: float):
+        best = self.bbox
+        for tt, b in self.boxes:
+            if tt <= t:
+                best = b
+        return best
 
 
 @dataclass
@@ -106,36 +110,50 @@ class ObjectState:
     track_id: int
     ref: str
     label: str
+    material: str
+    kind: str
     first_seen: float
     last_seen: float
     history: deque = field(default_factory=lambda: deque(maxlen=300))
-    state: EventState = EventState.OBJECT_DETECTED
-    activity: Activity = Activity.MOVING
-    carried: bool = False
-    carrier_id: int | None = None
-    carry_time: dict = field(default_factory=dict)        # person id -> seconds near+co-moving
-    carry_start: dict = field(default_factory=dict)       # person id -> (t, cx, cy) when association started
-    prior_stationary: bool = False
-    picked_up: bool = False
-    picked_up_t: float | None = None
-    ever_moved: bool = False
-    drop_t: float | None = None
-    drop_reasons: list = field(default_factory=list)
-    crowded_at_drop: bool = False
-    carrier_h_at_drop: float = 1.0
-    emitted: bool = False                 # final: nothing more will be reported for this object
+    state: EventState = S.OBJECT_DETECTED
     last_bbox: tuple | None = None
-    observing: bool = False               # watching the object after a raised event
+    # hand association
+    in_hand_since: float | None = None
+    last_in_hand: float | None = None
+    holder: int | None = None             # person track id
+    holder_hand: Hand | None = None
+    assoc: str = ""                       # "HAND" | ""
+    hand_scores: list = field(default_factory=list)
+    held_time: float = 0.0
+    # release cycle
+    release_t: float | None = None
+    release_by: float | None = None
+    release_hand_visible: bool = False
+    crowded: bool = False
+    fall_seen: bool = False
+    fall_drop: float = 0.0
+    low_vis_frames: int = 0
+    cycle_event: bool = False             # an event was raised in this release cycle
+    # observation after an incident
+    observing: bool = False
     observe_until: float = 0.0
-    rest_xy: tuple | None = None
-    incident_id: str | None = None        # set by the pipeline when an incident is created
-    unattributed: bool = False            # appeared on the ground without an observed carrier
-    persons_recent: list = field(default_factory=list)
-    person_contact: bool = False          # was ever inside a person's box while not carried (held / on lap)
+    rest_by: float | None = None
+    incident_id: str | None = None
+    dropper: int | None = None
+    # dustbin disposal verification
+    prev_state: EventState | None = None
+    pending_since: float | None = None
+    pending_bin: str | None = None
+    pending_method: str = ""
+    approaching_bin: bool = False
 
     @property
     def last(self) -> Obs:
         return self.history[-1]
+
+    @property
+    def carried(self) -> bool:
+        return self.state in (S.OBJECT_HELD, S.OBJECT_CARRIED)
 
 
 @dataclass
@@ -152,446 +170,502 @@ class ActionEvent:
     t: float
     object_bbox: tuple | None = None
     walked_away: bool = False
-    resolution: str | None = None         # for RESOLUTION events
+    resolution: str | None = None
     incident_id: str | None = None
+    t_release: float | None = None
+    person_bbox: tuple | None = None
+    material: str = ""
+    association: str = ""
+    bin_ref: str | None = None
+    method: str = ""                       # ENTERED_BIN_OPENING | RESTING_IN_BIN | VANISHED_AT_BIN_FRONT
+    verified: bool = False
+    is_cleanup: bool = False               # disposed by someone other than the original dropper
 
     def to_dict(self) -> dict:
         return {
-            "resolution": self.resolution, "incident_id": self.incident_id,
-            "state": self.state.value, "object_track_id": self.object_track_id, "object_ref": self.object_ref,
-            "object_label": self.object_label, "person_track_id": self.person_track_id,
-            "person_ref": self.person_ref, "association_conf": round(self.association_conf, 2),
+            "bin_ref": self.bin_ref, "method": self.method, "verified": self.verified,
+            "is_cleanup": self.is_cleanup,
+            "state": self.state.value, "resolution": self.resolution, "incident_id": self.incident_id,
+            "object_track_id": self.object_track_id, "object_ref": self.object_ref,
+            "object_label": self.object_label, "object_material": self.material,
+            "person_track_id": self.person_track_id, "person_ref": self.person_ref,
+            "association": self.association, "association_conf": round(self.association_conf, 2),
             "confidence": round(self.confidence, 2), "reasons": self.reasons, "t": self.t,
-            "walked_away": self.walked_away,
+            "t_release": self.t_release, "walked_away": self.walked_away,
         }
 
 
-def _dist_to_box(px: float, py: float, box, margin: float) -> float:
+def _dist_to_box(px, py, box, margin=0.0) -> float:
     x1, y1, x2, y2 = box
-    h = y2 - y1
-    w = x2 - x1
+    w, h = x2 - x1, y2 - y1
     x1 -= w * margin; x2 += w * margin; y1 -= h * margin; y2 += h * margin
-    dx = max(x1 - px, 0.0, px - x2)
-    dy = max(y1 - py, 0.0, py - y2)
-    return math.hypot(dx, dy)
+    return math.hypot(max(x1 - px, 0.0, px - x2), max(y1 - py, 0.0, py - y2))
 
 
 class ActionAnalyzer:
-    def __init__(self, cfg: ActionConfig | None = None):
+    def __init__(self, cfg: ActionConfig | None = None, ground: GroundZone | None = None,
+                 bin_zones: list | None = None):
         self.cfg = cfg or settings.action
+        # admin-calibrated fixed dustbin zones (normalised x1, y1, x2, y2) - work even when the
+        # detector misses the bin or a person stands in front of it
+        self.bin_zones = [tuple(z) for z in (bin_zones or [])]
+        self.ground = ground or GroundZone([(0, self.cfg.ground_zone), (1, self.cfg.ground_zone), (1, 1), (0, 1)])
         self.persons: dict[int, PersonState] = {}
         self.objects: dict[int, ObjectState] = {}
-        self._last_t: float | None = None
-        self._t0: float | None = None
-        self.bins: dict[int, tuple] = {}          # bin track id -> (ref, bbox, last_seen)
-        self._graveyard: list[tuple] = []         # recently forgotten objects (t, label, bbox)
-        # time-stamped log of activity / state changes (used by the AI Test Lab)
+        self.bins: dict[int, tuple] = {}
+        self.hands: list[Hand] = []
+        self.hands_available = False
+        self._last_person_t = -1e9
         self.log: deque = deque(maxlen=5000)
+        self._w = self._h = 1.0
 
     def reset(self) -> None:
         self.persons.clear()
         self.objects.clear()
         self.bins.clear()
-        self._graveyard.clear()
+        self.hands = []
         self.log.clear()
-        self._last_t = None
-        self._t0 = None
+        self._last_person_t = -1e9
 
-    def _near_bin(self, cx: float, cy: float, t: float) -> str | None:
-        for ref, (x1, y1, x2, y2), seen in self.bins.values():
-            if t - seen > 2.0:
-                continue
-            mx, my = (x2 - x1) * self.cfg.bin_margin, (y2 - y1) * self.cfg.bin_margin
-            if x1 - mx <= cx <= x2 + mx and y1 - my <= cy <= y2 + my:
-                return ref
-        return None
-
-    def _in_graveyard(self, d: Detection, t: float) -> bool:
-        self._graveyard = [g for g in self._graveyard if t - g[0] <= 120]
-        x1, y1, x2, y2 = d.bbox
-        for _, label, (a1, b1, a2, b2) in self._graveyard:
-            if label != d.label:
-                continue
-            iw, ih = max(0, min(x2, a2) - max(x1, a1)), max(0, min(y2, b2) - max(y1, b1))
-            inter = iw * ih
-            union = (x2 - x1) * (y2 - y1) + (a2 - a1) * (b2 - b1) - inter
-            if union > 0 and inter / union >= 0.3:
-                return True
-        return False
-
-    # ------------------------------------------------------------------ util
-    def _is_stationary(self, obj: ObjectState, t_now: float, frame_h: float) -> bool:
-        win = [o for o in obj.history if t_now - o.t <= self.cfg.stationary_seconds]
-        if len(win) < 3 or (win[-1].t - win[0].t) < self.cfg.stationary_seconds * 0.8:
-            return False
-        tol = self.cfg.stationary_tol * frame_h
-        xs = [o.cx for o in win]; ys = [o.cy for o in win]
-        return (max(xs) - min(xs)) <= tol * 2 and (max(ys) - min(ys)) <= tol * 2
-
-    def _pref(self, pid: int | None) -> str | None:
+    # ------------------------------------------------------------- helpers
+    def _pref(self, pid):
         if pid is None:
             return None
         p = self.persons.get(pid)
         return p.ref if p else f"#{pid}"
 
-    def _log(self, t: float, kind: str, o: ObjectState, value: str) -> None:
+    def _log(self, t, kind, o: ObjectState, value, person=None):
         self.log.append({"t": t, "kind": kind, "object": o.ref, "label": o.label, "value": value,
-                         "person": self._pref(o.carrier_id) if o.carried else None})
+                         "person": person if person is not None else self._pref(o.holder)})
+
+    def _set(self, o: ObjectState, state: EventState, t: float) -> None:
+        if o.state != state:
+            o.state = state
+            self._log(t, "state", o, state.value)
+
+    def _still(self, o: ObjectState, t: float, seconds: float) -> bool:
+        win = [h for h in o.history if t - h.t <= seconds]
+        if len(win) < 3 or win[-1].t - win[0].t < seconds * 0.8:
+            return False
+        tol = self.cfg.stationary_tol * self._h
+        return (max(h.bx for h in win) - min(h.bx for h in win) <= 2 * tol and
+                max(h.by for h in win) - min(h.by for h in win) <= 2 * tol)
+
+    def _descent_speed(self, o: ObjectState, t: float, window: float = 0.4) -> float:
+        win = [h for h in o.history if t - h.t <= window]
+        if len(win) < 2 or win[-1].t - win[0].t <= 0:
+            return 0.0
+        return (win[-1].by - win[0].by) / (win[-1].t - win[0].t) / self._h
+
+    def _active_bins(self, t: float) -> list[tuple[str, tuple]]:
+        out = [(ref, bbox) for ref, bbox, seen in self.bins.values() if t - seen <= self.cfg.bin_memory_s]
+        out += [(f"BZ-{i + 1}", (x1 * self._w, y1 * self._h, x2 * self._w, y2 * self._h))
+                for i, (x1, y1, x2, y2) in enumerate(self.bin_zones)]
+        return out
+
+    def _bin_at(self, x: float, y: float, t: float, region: str) -> str | None:
+        """region: 'opening' (top band where things go IN), 'interior' (inside the bin, inset),
+        'box' (anywhere on the bin's image, e.g. its front)."""
+        cfg = self.cfg
+        for ref, (x1, y1, x2, y2) in self._active_bins(t):
+            w, h = x2 - x1, y2 - y1
+            if region == "opening":
+                inside = x1 + 0.05 * w <= x <= x2 - 0.05 * w and \
+                    y1 - cfg.bin_opening_above * h <= y <= y1 + cfg.bin_opening_below * h
+            elif region == "interior":
+                inside = x1 + cfg.bin_inset * w <= x <= x2 - cfg.bin_inset * w and \
+                    y1 + cfg.bin_inset * h <= y <= y2 - cfg.bin_inset * h
+            else:
+                inside = x1 <= x <= x2 and y1 <= y <= y2
+            if inside:
+                return ref
+        return None
+
+    def _near_bin(self, x, y, t) -> str | None:     # kept for compatibility: strict interior test
+        return self._bin_at(x, y, t, "interior")
+
+    def _on_ground(self, o: ObjectState) -> bool:
+        return self.ground.contains(o.last.bx, o.last.by, self._w, self._h, margin_px=4)
+
+    def _hand_for(self, o: ObjectState) -> tuple[Hand | None, float]:
+        """Nearest hand to the object, distance in hand sizes."""
+        best, best_d = None, 1e9
+        for hd in self.hands:
+            d = _dist_to_box(hd.x, hd.y, o.last_bbox) / hd.size
+            if d < best_d:
+                best, best_d = hd, d
+        return best, best_d
 
     def object_states(self) -> dict[int, dict]:
-        """For the overlay / dashboards: track id -> {ref, state, activity, carried, carrier}."""
-        return {tid: {"ref": o.ref, "label": o.label, "state": o.state.value, "activity": o.activity.value,
-                      "carried": o.carried, "carrier": self._pref(o.carrier_id),
-                      "last_seen": o.last_seen, "observing": o.observing}
-                for tid, o in list(self.objects.items())}  # list(): safe snapshot for the UI thread
+        return {tid: {"ref": o.ref, "label": o.label, "state": o.state.value, "activity": o.state.value,
+                      "carried": o.carried, "carrier": self._pref(o.holder) if o.carried else None,
+                      "association": o.assoc, "last_seen": o.last_seen, "observing": o.observing}
+                for tid, o in list(self.objects.items())}
 
-    # ---------------------------------------------------------------- update
-    def update(self, detections: list[Detection], t: float, frame_shape) -> list[ActionEvent]:
-        """Feed one frame of tracked detections. Returns newly raised events."""
-        frame_h = float(frame_shape[0])
-        dt = 0.0 if self._last_t is None else max(0.0, t - self._last_t)
-        dt = min(dt, 0.5)  # don't let a stalled frame count as a long carry
-        self._last_t = t
-        if self._t0 is None:
-            self._t0 = t
-        cfg = self.cfg
+    # -------------------------------------------------------------- update
+    def update(self, detections: list[Detection], t: float, frame_shape, hands: list[Hand] | None = None
+               ) -> list[ActionEvent]:
+        self._h, self._w = float(frame_shape[0]), float(frame_shape[1])
+        self.hands_available = hands is not None
+        self.hands = list(hands or [])
         events: list[ActionEvent] = []
+
         for d in detections:
-            if d.category == "bin" and d.track_id is not None:
+            if d.track_id is None:
+                continue
+            if d.category == "person":
+                p = self.persons.get(d.track_id)
+                if p is None:
+                    p = self.persons[d.track_id] = PersonState(d.track_id, d.ref or f"#{d.track_id}", d.bbox, t)
+                p.bbox, p.last_seen, p.ref = d.bbox, t, d.ref or p.ref
+                p.boxes.append((t, d.bbox))
+                self._last_person_t = t
+            elif d.category == "bin":
                 self.bins[d.track_id] = (d.ref or f"#{d.track_id}", d.bbox, t)
+        visible = {pid: p for pid, p in self.persons.items() if p.last_seen == t}
+        for hd in self.hands:                          # attach each hand to the person whose box contains it
+            owners = [p for p in visible.values() if _dist_to_box(hd.x, hd.y, p.bbox, 0.10) <= 1e-6]
+            if not owners:
+                # an outstretched arm (e.g. towards a dustbin) can put the hand just outside the body box
+                reach = [p for p in visible.values()
+                         if _dist_to_box(hd.x, hd.y, p.bbox) <= 0.35 * (p.bbox[3] - p.bbox[1])]
+                owners = sorted(reach, key=lambda p: _dist_to_box(hd.x, hd.y, p.bbox))[:1]
+            hd.person_tid = (min(owners, key=lambda p: abs((p.bbox[0] + p.bbox[2]) / 2 - hd.x)).track_id
+                             if owners else None)
 
+        seen = set()
         for d in detections:
-            if d.category != "person" or d.track_id is None:
+            if d.category not in ANALYSED_KINDS or d.track_id is None:
                 continue
-            p = self.persons.get(d.track_id)
-            if p is None:
-                p = self.persons[d.track_id] = PersonState(d.track_id, d.ref or f"#{d.track_id}", d.bbox, t)
-            p.bbox, p.last_seen = d.bbox, t
-            cx, cy = d.center
-            p.history.append((t, cx, cy, p.height))
-
-        seen_objects = set()
-        for d in detections:
-            if d.category != "waste" or d.track_id is None:
-                continue
-            seen_objects.add(d.track_id)
+            seen.add(d.track_id)
             o = self.objects.get(d.track_id)
             if o is None:
-                o = self.objects[d.track_id] = ObjectState(d.track_id, d.ref or f"#{d.track_id}", d.label, t, t)
-                inherited = self._inherit_lost_track(o, d, t, frame_h)
-                if not inherited:
-                    if self._in_graveyard(d, t):
-                        o.prior_stationary = True            # same object re-acquired at the same spot
-                    elif t - self._t0 >= cfg.warmup_s and cfg.report_unattributed:
-                        o.unattributed = True
-                        o.persons_recent = sorted({p.ref for p in self.persons.values()
-                                                   if t - p.last_seen <= cfg.unattributed_person_window_s})
+                o = self.objects[d.track_id] = ObjectState(d.track_id, d.ref or f"#{d.track_id}", d.label,
+                                                           d.material, d.category, t, t)
+                self._inherit(o, d, t)
                 self._log(t, "state", o, o.state.value)
-            o.last_seen = t
-            o.last_bbox = d.bbox
+            o.ref, o.label, o.material, o.kind = d.ref or o.ref, d.label, d.material, d.category
+            if o.state == S.DISPOSAL_PENDING:          # it came back out / was only hidden: not disposed
+                self._log(t, "activity", o, "DISPOSAL_CANCELLED")
+                o.state, o.pending_since = o.prev_state or S.OBJECT_DETECTED, None
+            o.last_seen, o.last_bbox = t, d.bbox
+            bx, by = d.bottom_center
             cx, cy = d.center
-            o.history.append(Obs(t, cx, cy, d.bbox[3], d.conf))
-            prev_state = o.state
-            self._update_object(o, t, dt, frame_h, events, d.bbox)
-            if o.state != prev_state:
-                self._log(t, "state", o, o.state.value)
-            self._update_activity(o, t, frame_h)
+            o.history.append(Obs(t, bx, by, cx, cy, d.conf, d.visibility == "LOW"))
+            self._step(o, t, visible, events)
 
         for tid, o in list(self.objects.items()):
-            if tid in seen_objects:
-                continue
-            gone = t - o.last_seen > cfg.lost_timeout_s
-            bin_ref = self._near_bin(o.last.cx, o.last.cy, o.last_seen) if o.history else None
-            if gone and not o.emitted and bin_ref and (o.carried or o.observing or o.state == EventState.POSSIBLE_DROP):
-                events.append(self._disposal(o, bin_ref, t, "object disappeared into / at the dustbin"))
-            elif o.observing and gone:
-                events.append(self._resolve(o, "OBJECT_LOST", t,
-                                            "object left view during the observation period - outcome unknown"))
-            elif o.state == EventState.POSSIBLE_DROP and not o.emitted and gone:
-                reasons = o.drop_reasons + ["object lost from view after possible drop (left frame or occluded)"]
-                events.append(self._event(o, EventState.UNCERTAIN, reasons, t, frame_h, observe=False))
-            if t - o.last_seen > cfg.track_forget_s:
-                if o.last_bbox is not None and not o.carried:
-                    self._graveyard.append((o.last_seen, o.label, o.last_bbox))
-                del self.objects[tid]
+            if tid not in seen:
+                self._lost(o, t, events)
+                if t - o.last_seen > self.cfg.track_forget_s:
+                    del self.objects[tid]
         for pid, p in list(self.persons.items()):
-            if t - p.last_seen > cfg.track_forget_s:
+            if t - p.last_seen > self.cfg.track_forget_s:
                 del self.persons[pid]
         return events
 
-    def _inherit_lost_track(self, new: ObjectState, d: Detection, t: float, frame_h: float) -> None:
-        """A falling object often gets a NEW ByteTrack ID (fast motion / blur).
-        Hand the carry history of a recently lost, carried object of the same
-        label over to the new track so the drop can still be followed."""
-        cx, cy = d.center
-        best, best_d = None, 0.5 * frame_h
-        for tid, o in self.objects.items():
-            if o is new or o.emitted or not o.carried or o.label != d.label:
+    def _inherit(self, new: ObjectState, d: Detection, t: float) -> None:
+        """A falling object often gets a new tracker ID: continue the release cycle of a
+        recently lost, released/falling/held object of the same label nearby."""
+        bx, by = d.bottom_center
+        best, best_d = None, 0.5 * self._h
+        for o in self.objects.values():
+            if o is new or o.last_seen >= t or t - o.last_seen > self.cfg.lost_timeout_s:
                 continue
-            if o.last_seen >= t or t - o.last_seen > self.cfg.lost_timeout_s:
+            if o.state not in (S.OBJECT_RELEASED, S.OBJECT_FALLING, S.OBJECT_HELD, S.OBJECT_CARRIED,
+                               S.DISPOSAL_PENDING) or o.label != d.label:
                 continue
-            dist = math.hypot(cx - o.last.cx, cy - o.last.cy)
+            dist = math.hypot(bx - o.last.bx, by - o.last.by)
             if dist < best_d:
                 best, best_d = o, dist
         if best is None:
-            return False
-        for attr in ("carried", "carrier_id", "carry_time", "state", "drop_t", "drop_reasons", "picked_up",
-                     "ever_moved", "crowded_at_drop", "carrier_h_at_drop", "first_seen", "ref", "observing",
-                     "observe_until", "rest_xy", "incident_id", "unattributed", "persons_recent", "person_contact"):
+            return
+        for attr in ("state", "holder", "holder_hand", "assoc", "hand_scores", "held_time", "release_t", "release_by",
+                     "release_hand_visible", "crowded", "fall_seen", "fall_drop", "cycle_event", "first_seen", "ref",
+                     "last_in_hand", "in_hand_since", "low_vis_frames", "prev_state", "incident_id", "dropper"):
             setattr(new, attr, getattr(best, attr))
+        if new.state == S.DISPOSAL_PENDING:
+            self._log(t, "activity", new, "DISPOSAL_CANCELLED")
+            new.state, new.pending_since = new.prev_state or S.OBJECT_DETECTED, None
         new.history.extend(best.history)
-        new.drop_reasons = list(best.drop_reasons) + [
-            f"{best.ref} re-acquired by the tracker (new internal track {new.track_id})"]
         del self.objects[best.track_id]
-        return True
 
-    def _update_activity(self, o: ObjectState, t: float, frame_h: float) -> None:
-        cur = o.last
-        still = self._is_stationary(o, t, frame_h)
-        win = [ob for ob in o.history if t - ob.t <= 0.5]
-        falling = len(win) >= 2 and (win[-1].bottom - win[0].bottom) >= 0.05 * frame_h
-        if not still and len(win) >= 2 and math.hypot(win[-1].cx - win[0].cx, win[-1].cy - win[0].cy) > 0.02 * frame_h:
-            o.ever_moved = True
-        carrier = self.persons.get(o.carrier_id) if o.carrier_id is not None else None
-        near_carrier = carrier is not None and carrier.last_seen == t and \
-            _dist_to_box(cur.cx, cur.cy, carrier.bbox, self.cfg.near_margin) <= 1e-6
-        if falling:
-            act = Activity.MOVING_DOWN
-        elif o.state in (EventState.POSSIBLE_DROP,) and not still:
-            act = Activity.SEPARATED
-        elif still and (o.carried or o.ever_moved) and not near_carrier:
-            act = Activity.STATIONARY_AFTER_MOVE
-        elif o.carried and near_carrier:
-            act = Activity.PICKED_UP if (o.picked_up and o.picked_up_t is not None and t - o.picked_up_t < 2.0) \
-                else Activity.CARRIED
-        elif still:
-            act = Activity.STATIONARY
-        else:
-            act = Activity.MOVING
-        if act != o.activity:
-            o.activity = act
-            self._log(t, "activity", o, act.value)
-
-    def _update_object(self, o: ObjectState, t: float, dt: float, frame_h: float, events, bbox) -> None:
+    # ------------------------------------------------------------ the state machine
+    def _step(self, o: ObjectState, t: float, visible: dict, events: list) -> None:
         cfg = self.cfg
-        if o.emitted:
-            return
-        cur = o.last
-        visible = {pid: p for pid, p in self.persons.items() if p.last_seen == t}
+        hand, hd_dist = self._hand_for(o)
+        in_hand = hand is not None and hd_dist <= cfg.hand_near
+        if o.last.low_vis:
+            o.low_vis_frames += 1
+
         if o.observing:
-            self._observe(o, t, frame_h, visible, events)
-            return
-        # carried object brought to a dustbin and left there = proper disposal
-        if o.carried and self._is_stationary(o, t, frame_h):
-            bin_ref = self._near_bin(cur.cx, cur.cy, t)
-            if bin_ref:
-                events.append(self._disposal(o, bin_ref, t, "object placed at the dustbin and left there"))
-                return
-        # waste object appeared on the ground without anyone seen carrying it.
-        # An object inside / touching a person's box is being held or is on their lap (real false
-        # positive seen on the webcam: a phone in the hand) - such objects never qualify.
-        if not o.carried and any(_dist_to_box(cur.cx, cur.cy, p.bbox, cfg.near_margin) <= 1e-6
-                                 for p in visible.values()):
-            o.person_contact = True
-        if o.unattributed and not o.carried and not o.person_contact and o.state == EventState.OBJECT_DETECTED \
-                and t - o.first_seen >= cfg.unattributed_min_age_s and self._is_stationary(o, t, frame_h) \
-                and cur.bottom >= cfg.ground_zone * frame_h and not self._near_bin(cur.cx, cur.cy, t):
-            reasons = ["object appeared on the ground and stayed there; nobody was seen carrying or dropping it",
-                       ("people in view shortly before: " + ", ".join(o.persons_recent)) if o.persons_recent
-                       else "nobody was in view shortly before",
-                       "person unknown - no association is made"]
-            events.append(self._event(o, EventState.UNCERTAIN, reasons, t, frame_h, bbox=o.last_bbox,
-                                      unattributed=True))
+            self._observe(o, t, hand, in_hand, events)
             return
 
-        # Pre-existing stationary object seen before anyone carried it.
-        if not o.carried and o.state == EventState.OBJECT_DETECTED and self._is_stationary(o, t, frame_h):
-            o.prior_stationary = True
+        if in_hand:
+            o.last_in_hand = t
+            if o.in_hand_since is None:
+                o.in_hand_since = t
+            # picking up an object that lay on the ground (cleanup without an incident)
+            if o.state in (S.OBJECT_ON_GROUND, S.OBJECT_DETECTED, S.OBJECT_PICKED_UP) and o.rest_by is not None \
+                    and o.rest_by - o.last.by >= cfg.pickup_lift * self._h:
+                self._log(t, "activity", o, S.OBJECT_PICKED_UP.value, self._pref(hand.person_tid))
+                o.rest_by = None
+            if t - o.in_hand_since >= cfg.held_min_s and o.state not in (S.OBJECT_HELD, S.OBJECT_CARRIED):
+                # (re)grabbed: a new cycle starts - a new event needs a new release + ground contact
+                o.holder, o.assoc, o.cycle_event = hand.person_tid, "HAND", False
+                o.release_t, o.fall_seen, o.fall_drop, o.crowded, o.hand_scores = None, False, 0.0, False, []
+                o.held_time = 0.0
+                self._set(o, S.OBJECT_HELD, t)
+            if o.state in (S.OBJECT_HELD, S.OBJECT_CARRIED):
+                o.holder_hand = hand
+                if hand.person_tid is not None:
+                    o.holder = hand.person_tid
+                o.hand_scores.append(hand.score)
+                o.held_time = t - o.in_hand_since
+                win = [h for h in o.history if t - h.t <= 1.0]
+                moved = math.hypot(win[-1].bx - win[0].bx, win[-1].by - win[0].by) / self._h if len(win) > 1 else 0
+                self._set(o, S.OBJECT_CARRIED if moved >= cfg.carry_motion else S.OBJECT_HELD, t)
+                near = self._bin_at(o.last.cx, o.last.cy, t, "opening") or self._bin_at(o.last.cx, o.last.cy, t, "box")
+                if near and not o.approaching_bin:
+                    o.approaching_bin = True
+                    self._log(t, "activity", o, f"MOVING_TO_BIN {near}")
+            return
 
-        # ---------------- carry association (needs proximity AND co-movement)
-        near = {pid: p for pid, p in visible.items()
-                if _dist_to_box(cur.cx, cur.cy, p.bbox, cfg.near_margin) <= 1e-6}
-        for pid, p in near.items():
-            if pid not in o.carry_start:
-                o.carry_start[pid] = (t, cur.cx, cur.cy)
-            t0, x0, y0 = o.carry_start[pid]
-            moved = math.hypot(cur.cx - x0, cur.cy - y0) / p.height
-            # credit time only once the object has actually moved since association started
-            if moved >= cfg.carry_min_motion * 0.5:
-                o.carry_time[pid] = o.carry_time.get(pid, 0.0) + dt
-            if o.carry_time.get(pid, 0.0) >= cfg.carry_min_seconds and moved >= cfg.carry_min_motion:
-                if not o.carried or o.carrier_id != pid:
-                    if o.prior_stationary and not o.carried:
-                        o.picked_up, o.picked_up_t = True, t
-                        self.log.append({"t": t, "kind": "activity", "object": o.ref, "label": o.label,
-                                         "value": Activity.PICKED_UP.value, "person": p.ref})
-                    o.carried, o.carrier_id = True, pid
-                if o.state == EventState.POSSIBLE_DROP:
-                    # picked back up -> cancel the possible drop
-                    o.state, o.drop_t, o.drop_reasons = EventState.OBJECT_DETECTED, None, []
-                o.prior_stationary = False
-        for pid in list(o.carry_start):
-            if pid not in near:
-                o.carry_start.pop(pid, None)
+        o.in_hand_since = None
+        if o.state in (S.OBJECT_HELD, S.OBJECT_CARRIED):
+            self._maybe_release(o, t, visible)
+            return
+        if o.state in (S.OBJECT_DETECTED, S.OBJECT_PICKED_UP, S.OBJECT_ON_GROUND):
+            if o.state == S.OBJECT_PICKED_UP:
+                self._set(o, S.OBJECT_DETECTED, t)
+            # never held by an observed hand: only a real fall can start an (uncertain) cycle
+            if self._descent_speed(o, t) >= cfg.fall_speed and not o.cycle_event:
+                past = [h for h in o.history if t - h.t <= 0.4]
+                o.release_t, o.release_by, o.holder, o.assoc = t, past[0].by, None, ""
+                o.fall_seen, o.release_hand_visible = True, False
+                self._set(o, S.OBJECT_FALLING, t)
+            elif self._still(o, t, cfg.settle_s) and self._on_ground(o) and o.rest_by is None:
+                o.rest_by = o.last.by
+            return
+        if o.state in (S.OBJECT_RELEASED, S.OBJECT_FALLING):
+            descent = (o.last.by - (o.release_by if o.release_by is not None else o.last.by)) / self._h
+            o.fall_drop = max(o.fall_drop, descent)
+            if self._descent_speed(o, t) >= cfg.fall_speed and descent >= cfg.fall_min:
+                o.fall_seen = True
+                self._set(o, S.OBJECT_FALLING, t)
+            if self._still(o, t, cfg.settle_s):
+                self._settled(o, t, visible, events)
 
-        # ---------------- possible drop
-        if o.carried and o.state == EventState.OBJECT_DETECTED:
-            carrier = self.persons.get(o.carrier_id)
-            carry_desc = f"{o.ref} ({o.label}) observed moving with {carrier.ref if carrier else '?'}" + \
-                (" after being picked up" if o.picked_up else "") + \
-                f" for {o.carry_time.get(o.carrier_id, 0):.1f}s"
-            if carrier is not None and t - carrier.last_seen > 0.5 and self._is_stationary(o, t, frame_h):
-                o.state, o.drop_t = EventState.POSSIBLE_DROP, t
-                o.carrier_h_at_drop = carrier.height
-                o.drop_reasons = [carry_desc, f"{carrier.ref} left view while the object stayed behind"]
-            elif carrier is not None:
-                h = carrier.height
-                reasons = []
-                gap = _dist_to_box(cur.cx, cur.cy, carrier.bbox, 0.0) / h
-                if gap >= cfg.separation_thr:
-                    reasons.append(f"object separated from {carrier.ref} (gap {gap:.2f} x body height)")
-                win = [ob for ob in o.history if t - ob.t <= cfg.descent_window_s]
-                if len(win) >= 2:
-                    descent = (win[-1].bottom - min(ob.bottom for ob in win)) / h
-                    pwin = [ph for ph in carrier.history if t - ph[0] <= cfg.descent_window_s]
-                    p_desc = (pwin[-1][2] - min(ph[2] for ph in pwin)) / h if len(pwin) >= 2 else 0.0
-                    if descent >= cfg.descent_thr and descent - p_desc >= cfg.descent_thr * 0.7:
-                        reasons.append(f"object descended {descent:.2f} x body height while {carrier.ref} did not")
-                if reasons:
-                    o.state = EventState.POSSIBLE_DROP
-                    o.drop_t = t
-                    o.drop_reasons = [carry_desc] + reasons
-                    o.carrier_h_at_drop = h
-                    others = [p for pid, p in visible.items() if pid != carrier.track_id and
-                              _dist_to_box(cur.cx, cur.cy, p.bbox, 0.0) / p.height <= cfg.crowd_radius]
-                    o.crowded_at_drop = bool(others)
-                    if others:
-                        o.drop_reasons.append(
-                            f"{len(others)} other person(s) nearby ({', '.join(p.ref for p in others)}) - "
-                            "association ambiguous")
+    def _maybe_release(self, o: ObjectState, t: float, visible: dict) -> None:
+        cfg = self.cfg
+        holder_hands = [h for h in self.hands if h.person_tid == o.holder] or self.hands
+        gone_for = t - (o.last_in_hand or t)
+        if holder_hands:
+            gap = min(_dist_to_box(h.x, h.y, o.last_bbox) / h.size for h in holder_hands)
+            falling_away = gap >= cfg.release_gap and self._descent_speed(o, t) >= cfg.fall_speed
+            if (gone_for >= cfg.release_min_s and gap >= cfg.release_gap) or falling_away:
+                # falling_away: at ~7 FPS a dropped object can leave the frame within 2-3 frames,
+                # before the timer runs out - clear separation + independent fall is enough.
+                self._release(o, t, hand_visible=True, visible=visible)
+                if falling_away:
+                    o.fall_seen = True
+                    self._set(o, S.OBJECT_FALLING, t)
+            return
+        # no hand visible at all: release only if the object visibly moves on its own (falls)
+        if self._descent_speed(o, t) >= cfg.fall_speed and gone_for >= cfg.release_min_s:
+            self._release(o, t, hand_visible=False, visible=visible)
+            o.fall_seen = True
+            self._set(o, S.OBJECT_FALLING, t)
+        elif gone_for >= cfg.hand_lost_timeout_s and self._still(o, t, cfg.settle_s):
+            self._log(t, "activity", o, "PUT_DOWN_UNSEEN")     # hand left view, object resting: no event
+            self._set(o, S.OBJECT_DETECTED, t)
 
-        # ---------------- resolve a possible drop
-        if o.state == EventState.POSSIBLE_DROP and self._is_stationary(o, t, frame_h):
-            carrier = self.persons.get(o.carrier_id)
-            still_held = carrier is not None and carrier.last_seen == t and \
-                _dist_to_box(cur.cx, cur.cy, carrier.bbox, 0.0) <= 1e-6 and \
-                not any("descended" in r for r in o.drop_reasons)
-            if still_held:
-                return  # e.g. person stopped while holding it; keep waiting
-            bin_ref = self._near_bin(cur.cx, cur.cy, t)
-            if bin_ref:
-                events.append(self._disposal(o, bin_ref, t, "object came to rest at the dustbin"))
+    def _release(self, o: ObjectState, t: float, hand_visible: bool, visible: dict) -> None:
+        o.release_t = o.last_in_hand or t
+        past = [h for h in o.history if h.t <= o.release_t]
+        o.release_by = past[-1].by if past else o.last.by
+        o.release_hand_visible = hand_visible
+        o.fall_seen, o.fall_drop = False, 0.0
+        others = [h for h in self.hands if h.person_tid not in (None, o.holder) and
+                  _dist_to_box(h.x, h.y, o.last_bbox) / h.size <= self.cfg.crowd_hand_gap]
+        o.crowded = bool(others)
+        self._set(o, S.OBJECT_RELEASED, t)
+
+    def _settled(self, o: ObjectState, t: float, visible: dict, events: list) -> None:
+        bin_ref = self._bin_at(o.last.cx, o.last.cy, t, "interior") and \
+            self._bin_at(o.last.bx, o.last.by - 1, t, "interior")
+        if bin_ref:
+            events.append(self._disposal(o, bin_ref, t, "object came to rest INSIDE the dustbin", "RESTING_IN_BIN"))
+            return
+        if not self._on_ground(o):
+            # put on a table / shelf - not the calibrated ground: no event
+            self._log(t, "activity", o, "PLACED_ON_SURFACE")
+            self._set(o, S.OBJECT_DETECTED, t)
+            return
+        self._set(o, S.OBJECT_ON_GROUND, t)
+        o.rest_by = o.last.by
+        if not o.cycle_event:
+            events.append(self._raise(o, t, landed=True))
+
+    def _lost(self, o: ObjectState, t: float, events: list) -> None:
+        cfg = self.cfg
+        if not o.history or o.state in (S.DISPOSED_IN_DUSTBIN, S.DISPOSAL_UNVERIFIED):
+            return
+        if o.state == S.DISPOSAL_PENDING:
+            if t - o.pending_since >= cfg.disposal_confirm_s:
+                events.append(self._disposal(o, o.pending_bin, t, "object went in through the dustbin opening and "
+                                             "did not reappear", "ENTERED_BIN_OPENING"))
+            return
+        if t - o.last_seen <= cfg.lost_timeout_s * 0.5:
+            return
+        active = o.state in (S.OBJECT_HELD, S.OBJECT_CARRIED, S.OBJECT_RELEASED, S.OBJECT_FALLING) or o.observing
+        if active:
+            ls = o.last_seen
+            opening = self._bin_at(o.last.cx, o.last.cy, ls, "opening")
+            moving_in = self._descent_speed(o, ls, 0.6) > 0 or o.state in (S.OBJECT_RELEASED, S.OBJECT_FALLING) \
+                or o.carried
+            if opening and moving_in:
+                o.prev_state, o.pending_since, o.pending_bin = o.state, o.last_seen, opening
+                self._set(o, S.DISPOSAL_PENDING, t)
                 return
-            on_ground = cur.bottom >= cfg.ground_zone * frame_h
-            reasons = list(o.drop_reasons)
-            reasons.append(f"object stationary for >= {cfg.stationary_seconds:.1f}s after separation")
-            if on_ground and not o.crowded_at_drop:
-                reasons.append("object at rest inside the ground zone")
-                state = EventState.SUSPECTED_LITTERING
+            front = self._bin_at(o.last.cx, o.last.cy, ls, "box")
+            if front:
+                events.append(self._unverified(o, front, t))
+                return
+        if t - o.last_seen <= cfg.lost_timeout_s:
+            return
+        if o.observing:
+            events.append(self._resolve(o, "OBJECT_LOST", t, "object left view during the observation period"))
+            return
+        if o.state == S.OBJECT_FALLING and not o.cycle_event and cfg.report_lost_falls:
+            events.append(self._raise(o, t, landed=False))
+            self._set(o, S.OBJECT_DETECTED, t)
+        elif o.state in (S.OBJECT_RELEASED, S.OBJECT_FALLING):
+            self._set(o, S.OBJECT_DETECTED, t)
+
+    # ------------------------------------------------------------- events
+    def _raise(self, o: ObjectState, t: float, landed: bool) -> ActionEvent:
+        cfg = self.cfg
+        reasons = []
+        holder = o.holder
+        start = o.release_t if o.release_t is not None else t
+        person_recent = any(p.last_seen >= start - cfg.unknown_person_window_s for p in self.persons.values())
+        if holder is not None:
+            reasons.append(f"{o.ref} ({o.label}) was held in a detected hand by {self._pref(holder)} "
+                           f"for {o.held_time:.1f}s")
+            reasons.append("object separated from the hand" if o.release_hand_visible
+                           else "object left the hand area while the hand was NOT visible")
+        reasons.append(f"downward fall observed ({o.fall_drop:.2f} of frame height)" if o.fall_seen
+                       else "no falling motion observed (object may have been placed)")
+        reasons.append("object settled inside the calibrated ground zone" if landed
+                       else "object fell out of view - ground contact NOT observed")
+        weak = []
+        if holder is None:
+            weak.append("no hand / person association before the fall (possible accident)")
+        elif o.assoc != "HAND" or not o.release_hand_visible:
+            weak.append("hand association uncertain")
+        if not o.fall_seen:
+            weak.append("no drop motion")
+        if not landed:
+            weak.append("ground contact not seen")
+        if o.crowded:
+            weak.append("AMBIGUOUS: another person's hand near the object at release")
+        if o.kind == "unknown":
+            weak.append("object category unknown")
+        if o.low_vis_frames > 0.5 * max(1, len(o.history)):
+            weak.append("low visibility during most of the event")
+        if holder is None and not person_recent:
+            state = S.UNKNOWN_PERSON
+            reasons.append("no person was visible during the event - UNKNOWN PERSON")
+        elif weak:
+            state = S.UNCERTAIN
+            reasons.append("UNCERTAIN: " + "; ".join(weak))
+        else:
+            state = S.SUSPECTED_LITTERING
+        if o.kind == "item":
+            reasons.append("object is a NON-WASTE item (e.g. phone, book) - logged, no incident")
+        confs = [h.conf for h in o.history]
+        det = sum(confs) / len(confs) if confs else 0.0
+        conf = det * (0.25 + 0.2 * (o.assoc == "HAND") + 0.2 * o.fall_seen + 0.2 * landed +
+                      0.15 * o.release_hand_visible)
+        assoc = 0.0
+        if holder is not None:
+            hs = sum(o.hand_scores) / len(o.hand_scores) if o.hand_scores else 0.4
+            assoc = min(1.0, o.held_time / 1.0) * hs
+            if o.crowded:
+                assoc *= 0.5
+        reasons.append("person ID is a temporary, anonymous tracking ID - a POSSIBLE association, "
+                       "not an identification")
+        walked = holder is not None and (holder not in self.persons or t - self.persons[holder].last_seen > 0.5)
+        if walked:
+            reasons.append(f"{self._pref(holder)} is no longer in view (walked away)")
+        o.cycle_event = True
+        o.dropper = holder
+        self._log(t, "event", o, state.value)
+        if landed:
+            o.observing, o.observe_until, o.rest_by = True, t + cfg.observe_seconds, o.last.by
+            self._set(o, S.AWAITING_ADMIN_REVIEW, t)
+        p_bbox = self.persons[holder].bbox_at(start) if holder in self.persons else None
+        return ActionEvent(state, o.track_id, o.ref, o.label, holder if assoc > 0 else None,
+                           self._pref(holder) if assoc > 0 else None, assoc, conf, reasons, t, o.last_bbox, walked,
+                           None, None, o.release_t, p_bbox, o.material, o.assoc)
+
+    def _observe(self, o: ObjectState, t: float, hand: Hand | None, in_hand: bool, events: list) -> None:
+        bin_ref = self._bin_at(o.last.cx, o.last.cy, t, "interior")
+        lifted = o.rest_by is not None and o.rest_by - o.last.by >= self.cfg.pickup_lift * self._h
+        if in_hand and lifted:
+            pid = hand.person_tid
+            if o.dropper is None:
+                res, why = "OBJECT_PICKED_UP", f"{self._pref(pid)} picked the object up (dropper unknown)"
+            elif pid == o.dropper:
+                res, why = "SELF_CORRECTED", f"{self._pref(pid)} picked their object back up"
             else:
-                if not on_ground:
-                    reasons.append("object at rest ABOVE the ground zone (may have been placed on a surface)")
-                state = EventState.UNCERTAIN
-            events.append(self._event(o, state, reasons, t, frame_h, bbox))
-
-    def _walked_away(self, o: ObjectState, t: float) -> tuple[bool, str | None]:
-        carrier = self.persons.get(o.carrier_id)
-        if carrier is None or t - carrier.last_seen > 0.5:
-            return True, f"{self._pref(o.carrier_id)} is no longer in view (walked away)"
-        gap = _dist_to_box(o.last.cx, o.last.cy, carrier.bbox, 0.0) / carrier.height
-        if gap >= self.cfg.separation_thr * 1.5:
-            return True, f"{carrier.ref} moved away from the object (gap {gap:.2f} x body height)"
-        return False, None
-
-    def _observe(self, o: ObjectState, t: float, frame_h: float, visible: dict, events: list) -> None:
-        """Watch an object after a raised event until it is resolved or the period ends."""
-        cur = o.last
-        bin_ref = self._near_bin(cur.cx, cur.cy, t)
-        rx, ry = o.rest_xy or (cur.cx, cur.cy)
-        for pid, p in visible.items():
-            near = _dist_to_box(cur.cx, cur.cy, p.bbox, self.cfg.near_margin) <= 1e-6
-            moved = math.hypot(cur.cx - rx, cur.cy - ry) / p.height
-            if near and moved >= self.cfg.carry_min_motion:
-                if bin_ref:
-                    break   # being put into the bin - handled below / when it disappears
-                if o.carrier_id is None:
-                    # nobody was seen dropping it, so "self-corrected" vs "cleaned by another" is unknowable
-                    events.append(self._resolve(o, "PICKED_UP", t, f"{p.ref} picked the object up (dropper unknown)",
-                                  person=pid))
-                elif pid == o.carrier_id:
-                    events.append(self._resolve(o, "SELF_CORRECTED", t, f"{p.ref} picked the object back up",
-                                  person=pid))
-                else:
-                    events.append(self._resolve(o, "CLEANED_BY_OTHER", t,
-                                  f"{p.ref} (a different tracked person) picked the object up", person=pid))
-                return
-        if bin_ref and self._is_stationary(o, t, frame_h) and math.hypot(cur.cx - rx, cur.cy - ry) > 0.02 * frame_h:
-            events.append(self._resolve(o, "DISPOSED_IN_BIN", t, f"object moved to dustbin {bin_ref}"))
+                res, why = "CLEANED_BY_OTHER_PERSON", f"{self._pref(pid)} (a different person) picked the object up"
+            events.append(self._resolve(o, res, t, why, pid))
+            o.rest_by = None
+            return
+        if bin_ref and self._still(o, t, self.cfg.settle_s):
+            events.append(self._disposal(o, bin_ref, t, "object moved INTO the dustbin", "RESTING_IN_BIN"))
             return
         if t >= o.observe_until:
             events.append(self._resolve(o, "UNRESOLVED", t,
-                          f"object still lying there after the {self.cfg.observe_seconds:.0f}s observation period"))
+                                        f"object still on the ground after {self.cfg.observe_seconds:.0f}s"))
+            self._set(o, S.OBJECT_ON_GROUND, t)
 
-    def _resolve(self, o: ObjectState, resolution: str, t: float, why: str, person: int | None = None) -> ActionEvent:
+    def _resolve(self, o: ObjectState, res: str, t: float, why: str, pid: int | None = None) -> ActionEvent:
         o.observing = False
-        o.emitted = True
-        self._log(t, "resolution", o, resolution)
-        return ActionEvent(EventState.RESOLUTION, o.track_id, o.ref, o.label, person, self._pref(person), 0.0, 0.0,
-                           [why], t, o.last_bbox, False, resolution, o.incident_id)
+        self._log(t, "resolution", o, res, self._pref(pid))
+        if res in ("SELF_CORRECTED", "CLEANED_BY_OTHER_PERSON", "OBJECT_PICKED_UP"):
+            self._set(o, S.OBJECT_PICKED_UP, t)
+        return ActionEvent(S.RESOLUTION, o.track_id, o.ref, o.label, pid, self._pref(pid), 0.0, 0.0, [why], t,
+                           o.last_bbox, False, res, o.incident_id, material=o.material)
 
-    def _disposal(self, o: ObjectState, bin_ref: str, t: float, why: str) -> ActionEvent:
-        was_observing = o.observing
-        o.observing = False
-        o.emitted = True
-        self._log(t, "event", o, EventState.DISPOSED_IN_BIN.value)
-        reasons = [why, f"dustbin {bin_ref}", "proper disposal - no incident"]
-        if was_observing:
-            return ActionEvent(EventState.RESOLUTION, o.track_id, o.ref, o.label, o.carrier_id,
-                               self._pref(o.carrier_id), 0.0, 0.0, reasons, t, o.last_bbox, False,
-                               "DISPOSED_IN_BIN", o.incident_id)
-        return ActionEvent(EventState.DISPOSED_IN_BIN, o.track_id, o.ref, o.label, o.carrier_id,
-                           self._pref(o.carrier_id), 0.0, 0.0, reasons, t, o.last_bbox)
+    def _disposal(self, o: ObjectState, bin_ref: str, t: float, why: str, method: str) -> ActionEvent:
+        """VERIFIED proper disposal. Never an incident, never a fine. If the object belonged to an
+        earlier littering incident, the event links to it (cleanup / self-correction)."""
+        o.observing, o.cycle_event, o.pending_since = False, True, None
+        disposer = o.holder
+        cleanup = o.incident_id is not None or (o.dropper is not None and disposer is not None and disposer != o.dropper)
+        self._log(t, "event", o, S.DISPOSED_IN_DUSTBIN.value, self._pref(disposer))
+        self._set(o, S.DISPOSED_IN_DUSTBIN, t)
+        reasons = [why, f"dustbin {bin_ref}", "PROPER WASTE DISPOSAL - no incident, no fine"]
+        if cleanup:
+            reasons.append("the object belonged to an earlier suspected-littering event - recorded as cleanup")
+        assoc = "HAND" if o.assoc == "HAND" and disposer is not None else ""
+        return ActionEvent(S.DISPOSED_IN_DUSTBIN, o.track_id, o.ref, o.label, disposer if assoc else None,
+                           self._pref(disposer) if assoc else None, 1.0 if assoc else 0.0, 0.0, reasons, t,
+                           o.last_bbox, False, "DISPOSED_IN_DUSTBIN", o.incident_id, o.release_t, None, o.material,
+                           assoc, bin_ref, method, True, cleanup)
 
-    def _event(self, o: ObjectState, state: EventState, reasons, t, frame_h, bbox=None, observe: bool = True,
-               unattributed: bool = False) -> ActionEvent:
-        if unattributed:
-            confs = [ob.conf for ob in o.history]
-            conf = (sum(confs) / len(confs) if confs else 0.0) * 0.5
-            self._log(t, "event", o, state.value)
-            o.state = EventState.AWAITING_VERIFICATION
-            o.observing, o.observe_until, o.rest_xy = True, t + self.cfg.observe_seconds, (o.last.cx, o.last.cy)
-            return ActionEvent(state, o.track_id, o.ref, o.label, None, None, 0.0, conf, list(reasons), t, bbox)
-        total = sum(o.carry_time.values()) or 1.0
-        carrier_time = o.carry_time.get(o.carrier_id, 0.0)
-        dominance = carrier_time / total
-        assoc = dominance * min(1.0, carrier_time / (2 * self.cfg.carry_min_seconds))
-        if o.crowded_at_drop:
-            assoc *= 0.5
-        confs = [ob.conf for ob in o.history]
-        det_conf = sum(confs) / len(confs) if confs else 0.0
-        evidence_terms = 0.6
-        if any("separated" in r or "left view" in r for r in reasons):
-            evidence_terms += 0.2
-        if any("descended" in r for r in reasons):
-            evidence_terms += 0.2
-        conf = det_conf * evidence_terms
-        if state == EventState.UNCERTAIN:
-            conf *= 0.6
-        walked, why = self._walked_away(o, t)
-        reasons = list(reasons)
-        if walked and why:
-            reasons.append(why)
-        if observe:
-            o.observing, o.observe_until, o.rest_xy = True, t + self.cfg.observe_seconds, (o.last.cx, o.last.cy)
-        else:
-            o.emitted = True
-        self._log(t, "event", o, state.value)
-        o.state = EventState.AWAITING_VERIFICATION if (state == EventState.SUSPECTED_LITTERING or
-                                                       self.cfg.report_uncertain) else state
-        person = o.carrier_id if assoc > 0 else None
-        if o.crowded_at_drop:
-            reasons.append("AMBIGUOUS person-object association (other people nearby)")
-        reasons.append("person ID is a temporary, anonymous tracking ID - a POSSIBLE association, "
-                       "not an identification")
-        return ActionEvent(state, o.track_id, o.ref, o.label, person, self._pref(person), assoc, conf,
-                           reasons, t, bbox, walked)
+    def _unverified(self, o: ObjectState, bin_ref: str, t: float) -> ActionEvent:
+        """The object vanished at the bin's front / side: it may be behind the bin or occluded.
+        NOT a confirmed disposal and NOT littering."""
+        o.observing, o.cycle_event = False, True
+        self._log(t, "event", o, S.DISPOSAL_UNVERIFIED.value)
+        self._set(o, S.DISPOSAL_UNVERIFIED, t)
+        reasons = ["object disappeared at the front/side of the dustbin, not through its opening",
+                   "possibly hidden behind the bin or occluded - disposal NOT confirmed (UNCERTAIN)"]
+        return ActionEvent(S.DISPOSAL_UNVERIFIED, o.track_id, o.ref, o.label, None, None, 0.0, 0.0, reasons, t,
+                           o.last_bbox, False, "DISPOSAL_UNVERIFIED", o.incident_id, o.release_t, None, o.material,
+                           "", bin_ref, "VANISHED_AT_BIN_FRONT", False, False)

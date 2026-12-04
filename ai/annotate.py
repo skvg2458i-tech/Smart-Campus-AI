@@ -15,11 +15,15 @@ BIN_COLOR = (200, 90, 160)        # purple - dustbin
 UNKNOWN_COLOR = (150, 150, 150)   # grey - unknown object (never waste)
 STATE_COLORS = {
     "OBJECT_DETECTED": WASTE_COLOR,
-    "POSSIBLE_DROP": (0, 140, 255),
-    "SUSPECTED_LITTERING": (40, 40, 230),
-    "UNCERTAIN": (200, 120, 200),
-    "AWAITING_VERIFICATION": (40, 40, 230),
+    "OBJECT_HELD": WASTE_COLOR,
+    "OBJECT_CARRIED": WASTE_COLOR,
+    "OBJECT_RELEASED": (0, 140, 255),
+    "OBJECT_FALLING": (0, 90, 255),
+    "OBJECT_ON_GROUND": (0, 90, 255),
+    "AWAITING_ADMIN_REVIEW": (40, 40, 230),
+    "DISPOSED_IN_DUSTBIN": (110, 190, 60),
 }
+HAND_COLOR = (60, 220, 255)
 
 
 def _label(img, text, x, y, color):
@@ -40,14 +44,21 @@ def stamp(img: np.ndarray, text: str | None = None) -> np.ndarray:
 
 
 def draw(frame: np.ndarray, detections: list[Detection], obj_states: dict | None = None,
-         fps: float | None = None, status: str = "", ground_zone: float | None = None) -> np.ndarray:
+         fps: float | None = None, status: str = "", ground_zone: float | None = None, ground=None,
+         hands=None) -> np.ndarray:
     img = frame.copy()
     obj_states = obj_states or {}
     h, w = img.shape[:2]
-    if ground_zone is not None:
+    if ground is not None:
+        ground.draw(img)
+    elif ground_zone is not None:
         gy = int(ground_zone * h)
         cv2.line(img, (0, gy), (w, gy), (120, 120, 120), 1, cv2.LINE_AA)
         cv2.putText(img, "ground zone", (6, gy - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (160, 160, 160), 1, cv2.LINE_AA)
+    for hd in hands or []:
+        x1, y1, x2, y2 = map(int, hd.bbox)
+        cv2.rectangle(img, (x1, y1), (x2, y2), HAND_COLOR, 1)
+        cv2.circle(img, (int(hd.x), int(hd.y)), 4, HAND_COLOR, -1)
     for d in detections:
         x1, y1, x2, y2 = map(int, d.bbox)
         if d.category == "person":
@@ -65,17 +76,15 @@ def draw(frame: np.ndarray, detections: list[Detection], obj_states: dict | None
         else:
             st = obj_states.get(d.track_id, {})
             state = st.get("state", "OBJECT_DETECTED")
-            act = st.get("activity", "")
             color = STATE_COLORS.get(state, WASTE_COLOR)
             text = f"{d.category_display}: {d.label} {d.name} {d.conf:.2f}"
-            if st.get("observing"):
-                text += " | OBSERVING"
+            if state in ("OBJECT_HELD", "OBJECT_CARRIED"):
+                text += f" | {state.replace('OBJECT_', '')}" + (f" by {st['carrier']}" if st.get("carrier") else "") \
+                    + " (in use)"
             elif state not in ("OBJECT_DETECTED", ""):
                 text += f" | {state}"
-            elif act in ("CARRIED", "PICKED_UP") and st.get("carrier"):
-                text += f" | {act} by {st['carrier']} (in use)"
-            elif act:
-                text += f" | {act}"
+        if getattr(d, "visibility", "OK") == "LOW" and d.category != "person":
+            text += " | LOW VISIBILITY"
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
         _label(img, text, x1, y1, color)
     hud = []

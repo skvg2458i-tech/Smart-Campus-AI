@@ -15,8 +15,9 @@ from services import incidents as svc
 theme.hero("Administrator Console", "Live monitoring · incident management · demonstration fines")
 admin = ui.require_admin()
 
-tab_over, tab_live, tab_inc, tab_fines, tab_settings = st.tabs(
-    ["📊 Overview", "🎥 Live Monitoring", "🧾 Incident Management", "💳 Fines & Receipts", "⚙️ Settings"])
+tab_over, tab_live, tab_inc, tab_disp, tab_fines, tab_settings = st.tabs(
+    ["📊 Overview", "🎥 Live Monitoring", "🧾 Incident Management", "♻️ Proper Waste Disposal",
+     "💳 Fines & Receipts", "⚙️ Settings"])
 
 
 def _time(iso: str | None) -> str:
@@ -135,25 +136,37 @@ with tab_inc:
         st.divider()
         name, usn = svc.student_display(inc)
         theme.section(f"Evidence – {inc['id']}")
-        ev_tabs = st.tabs(["👤 Person photo", "🧴 Waste photo", "🖼️ Full frame", "🎬 Video", "📋 Analysis"])
+        ev_tabs = st.tabs(["👤 Person & 🧴 waste", "⏱️ Event timeline", "🎬 Video", "📋 Analysis"])
         with ev_tabs[0]:
-            ui.evidence_image(inc.get("person_photo_path"), f"Person {inc.get('person_ref') or ''}")
-            st.caption("Cropped from the camera frame. Identity is NOT determined by the system "
-                       "(no facial recognition).")
+            cp, co = st.columns(2)
+            with cp:
+                ui.evidence_image(inc.get("person_photo_path"), f"Person {inc.get('person_ref') or ''}")
+                st.caption("Cropped at the moment of release. Identity is NOT determined by the system "
+                           "(no facial recognition).")
+            with co:
+                ui.evidence_image(inc.get("object_photo_path"), f"Object {inc.get('object_ref') or ''}")
+                st.caption("Cropped when the object lay on the ground.")
         with ev_tabs[1]:
-            ui.evidence_image(inc.get("object_photo_path"), f"Object {inc.get('object_ref') or ''}")
-        with ev_tabs[2]:
-            ui.evidence_image(inc.get("screenshot_path"), "Annotated frame at event time")
+            if inc.get("release_path") or inc.get("pre_event_path"):
+                c1, c2 = st.columns(2)
+                with c1:
+                    ui.evidence_image(inc.get("pre_event_path"), "1 · Pre-event")
+                    ui.evidence_image(inc.get("ground_path") or inc.get("screenshot_path"), "3 · Ground contact")
+                with c2:
+                    ui.evidence_image(inc.get("release_path"), "2 · Object released")
+                    ui.evidence_image(inc.get("post_event_path"), "4 · Post-event")
+            else:   # incidents recorded before the event-based evidence upgrade
+                ui.evidence_image(inc.get("screenshot_path"), "Annotated frame at event time")
             if inc.get("frame_path") and Path(inc["frame_path"]).exists():
                 with st.expander("Raw frame (no overlay)"):
                     st.image(inc["frame_path"], width="stretch")
-        with ev_tabs[3]:
+        with ev_tabs[2]:
             if svc.evidence_exists(inc["clip_path"]):
                 st.video(inc["clip_path"])
-                st.caption("About 3 s before and 3 s after the event.")
+                st.caption("From ~2 s before the release to ~3 s after ground contact.")
             else:
                 st.info("Clip is still being written (needs ~3 s of post-event frames) or the camera was stopped.")
-        with ev_tabs[4]:
+        with ev_tabs[3]:
             for r in json.loads(inc["reasons"] or "[]"):
                 st.markdown(f"- {r}")
             if inc["metadata_path"] and Path(inc["metadata_path"]).exists():
@@ -182,7 +195,7 @@ with tab_inc:
             if inc["status"] == "AWAITING_VERIFICATION":
                 theme.note("Confirm only if the video clearly shows the object being dropped. "
                            "Confirming does <b>not</b> identify anyone – the person stays <b>Unknown Student</b>.")
-                if inc.get("resolution") in ("SELF_CORRECTED", "CLEANED_BY_OTHER", "DISPOSED_IN_BIN"):
+                if inc.get("resolution") in svc.NO_FINE_RESOLUTIONS:
                     st.info(f"The AI observed: {svc.RESOLUTION_TEXT[inc['resolution']]}. Check the video before deciding.")
                 with st.form(f"review_{sel}"):
                     notes = st.text_area("Review notes", placeholder="What you saw in the evidence")
@@ -229,7 +242,10 @@ with tab_inc:
                                  disabled=pick == cur):
                         svc.associate_student(sel, pick, admin)
                         st.rerun()
-                    if cur:
+                    block = svc.fine_block_reason(inc)
+                    if cur and block:
+                        st.warning(f"Fine not possible (enforced by the backend): {block}")
+                    elif cur:
                         with st.form(f"fine_{sel}"):
                             amt = st.number_input("Demo fine amount (INR)", min_value=settings.fine.min_amount,
                                                   max_value=settings.fine.max_amount,
@@ -241,6 +257,41 @@ with tab_inc:
                                 st.rerun()
                     else:
                         st.caption("A demo fine can be generated once a student is associated.")
+
+# ------------------------------------------------------- proper waste disposal
+with tab_disp:
+    st.markdown("Positive events: waste that went **into a dustbin**. These are stored separately from littering "
+                "incidents (table `disposal_events`) and **can never be turned into a fine** - the backend and the "
+                "database both refuse it.")
+    s = svc.stats()
+    c = st.columns(3)
+    theme.kpi(c[0], "Proper disposals", s["disposals_verified"], "verified bin entries", True)
+    theme.kpi(c[1], "Of which cleanups", s["disposals_cleanup"], "someone binned earlier litter", True)
+    theme.kpi(c[2], "Unverified", s["disposals_unverified"], "vanished at the bin front - not confirmed", True)
+    rows_d = svc.list_disposals()
+    if not rows_d:
+        theme.note("No dustbin disposals recorded yet. Make sure a dustbin is in view (shown as DUSTBIN B-xxx) "
+                   "or mark a fixed dustbin zone in Settings.")
+    else:
+        df = pd.DataFrame([{
+            "ID": r["id"], "time": _time(r["event_time"]), "status": r["status"],
+            "classification": r["classification"], "waste": r["object_category"],
+            "category": (r["object_material"] or "").replace("_", " ").title(),
+            "person": r["person_ref"] or "not reliably associated", "bin": r["bin_ref"], "method": r["method"],
+            "cleanup": "yes" if r["is_cleanup"] else "", "related incident": r["related_incident_id"] or "",
+        } for r in rows_d])
+        st.dataframe(df, hide_index=True, width="stretch")
+        pick = st.selectbox("Evidence", [r["id"] for r in rows_d])
+        r = next(x for x in rows_d if x["id"] == pick)
+        e1, e2 = st.columns(2)
+        with e1:
+            ui.evidence_image(r.get("release_path"), "Object released / moving to the bin")
+        with e2:
+            ui.evidence_image(r.get("screenshot_path"), "Disposal moment")
+        if svc.evidence_exists(r.get("clip_path")):
+            st.video(r["clip_path"])
+        for reason in json.loads(r["reasons"] or "[]"):
+            st.markdown(f"- {reason}")
 
 # ------------------------------------------------------------------ fines
 with tab_fines:
@@ -297,6 +348,67 @@ with tab_settings:
             set_setting("detector_mode", pick, actor=admin)
             st.success(f"Saved. `{pick}` is used the next time the camera starts"
                        + (" – stop and start the camera to switch now." if mon.running else "."))
+    theme.section("Ground zone calibration")
+    import json as _json
+
+    import cv2
+    import numpy as np
+
+    from ai.ground import DEFAULT_POLYGON, SETTING_KEY, GroundZone
+    gz = GroundZone.from_settings()
+    st.caption("Mark where the FLOOR is in this camera's view (objects count as 'on the ground' only when their "
+               "bottom-centre is inside). Use a trapezoid to follow the floor's perspective. Corners are fractions "
+               "of the frame (0 = left/top, 1 = right/bottom), in order: far-left, far-right, near-right, near-left.")
+    snap = None
+    if mon.latest_jpeg and mon.running:
+        snap = cv2.imdecode(np.frombuffer(mon.latest_jpeg, np.uint8), cv2.IMREAD_COLOR)
+    poly = list(gz.polygon) + [gz.polygon[-1]] * max(0, 4 - len(gz.polygon))
+    with st.form("ground_cfg"):
+        cols = st.columns(4)
+        names = ["far-left", "far-right", "near-right", "near-left"]
+        pts = []
+        for i, col in enumerate(cols):
+            with col:
+                st.markdown(f"**{names[i]}**")
+                x = st.slider("x", 0.0, 1.0, float(poly[i][0]), 0.01, key=f"gz_x{i}")
+                y = st.slider("y", 0.0, 1.0, float(poly[i][1]), 0.01, key=f"gz_y{i}")
+                pts.append((x, y))
+        b1, b2 = st.columns(2)
+        save_gz = b1.form_submit_button("Save ground zone", type="primary", width="stretch")
+        reset_gz = b2.form_submit_button("Reset to default (bottom 45 %)", width="stretch")
+    if save_gz:
+        try:
+            GroundZone(pts)
+            set_setting(SETTING_KEY, _json.dumps([[round(x, 4), round(y, 4)] for x, y in pts]), actor=admin)
+            st.success("Saved - applied the next time the camera starts.")
+        except ValueError as exc:
+            st.error(str(exc))
+    if reset_gz:
+        set_setting(SETTING_KEY, _json.dumps(DEFAULT_POLYGON), actor=admin)
+        st.success("Reset - applied the next time the camera starts.")
+    preview = snap if snap is not None else np.full((540, 960, 3), 235, np.uint8)
+    GroundZone(pts).draw(preview, color=(0, 160, 255))
+    st.image(cv2.cvtColor(preview, cv2.COLOR_BGR2RGB),
+             caption="Preview on the live camera frame" if snap is not None
+             else "Start the camera to preview the zone on the real view", width="stretch")
+    theme.section("Fixed dustbin zones")
+    st.caption("Optional: mark where dustbins stand in this camera's view. Disposals into a marked zone are "
+               "recognised even when the detector misses the bin or a person stands in front of it. Each zone is "
+               "the bin's outline (x1, y1 = top-left, x2, y2 = bottom-right, fractions of the frame).")
+    zones = json.loads(get_setting("bin_zones", "[]") or "[]")
+    with st.form("bin_zones"):
+        new_zones = []
+        for i in range(2):
+            z = zones[i] if i < len(zones) else [0.6, 0.55, 0.75, 0.95]
+            on = st.checkbox(f"Dustbin zone {i + 1}", value=i < len(zones), key=f"bz_on{i}")
+            cz = st.columns(4)
+            vals = [cz[j].slider(lbl, 0.0, 1.0, float(z[j]), 0.01, key=f"bz{i}{j}")
+                    for j, lbl in enumerate(("x1", "y1", "x2", "y2"))]
+            if on and vals[2] > vals[0] and vals[3] > vals[1]:
+                new_zones.append([round(v, 4) for v in vals])
+        if st.form_submit_button("Save dustbin zones", type="primary"):
+            set_setting("bin_zones", json.dumps(new_zones), actor=admin)
+            st.success(f"Saved {len(new_zones)} zone(s) - applied the next time the camera starts.")
     theme.section("Supported classes")
     ui.supported_classes_note(mon)
     theme.section("AI thresholds (read-only - edit config.py)")

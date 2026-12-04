@@ -10,7 +10,7 @@ c = st.columns(4)
 theme.kpi(c[0], "Frames analysed", f"{s['frames']:,}", f"{s['sessions']} camera session(s)", True)
 theme.kpi(c[1], "Suspected incidents", s["incidents"], f"{s['awaiting']} awaiting review", True)
 theme.kpi(c[2], "Confirmed", s["confirmed"], f"{s['rejected']} rejected", True)
-theme.kpi(c[3], "Demo fines issued", s["fines"], f"{s['fines_paid']} paid (simulated)", True)
+theme.kpi(c[3], "Proper disposals", s["disposals_verified"], f"{s['fines']} demo fines issued", True)
 
 st.write("")
 theme.section("How it works")
