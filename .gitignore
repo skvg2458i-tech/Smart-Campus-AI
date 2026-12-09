@@ -26,3 +26,8 @@ runs/
 .claude/settings.local.json
 .streamlit/secrets.toml
 .env
+
+# MATLAB edition: ship its two ONNX models (both under 100 MB); skip upload staging chunks
+!matlab/models/onnx/*.onnx
+matlab/_upload/
+.agents/
