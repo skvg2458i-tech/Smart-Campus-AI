@@ -4,6 +4,7 @@
   python cli.py webcam [--seconds 20] [--no-window]   live webcam with OpenCV window (q to quit)
   python cli.py video <path> [--out annotated.mp4] [--no-incidents]
                                                       run the full pipeline on a staged video file
+  python cli.py benchmark [--seconds 6] [--modes coco world]   measure latency / FPS per detector mode
 """
 from __future__ import annotations
 
@@ -86,6 +87,11 @@ def cmd_video(a):
                       "events": pipe.events, "incidents": pipe.incident_ids}, indent=2, default=str))
 
 
+def cmd_benchmark(a):
+    from services.benchmark import benchmark
+    print(json.dumps(benchmark(a.seconds, a.modes), indent=2))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -95,6 +101,8 @@ def main():
     p.set_defaults(fn=cmd_webcam)
     p = sub.add_parser("video"); p.add_argument("path"); p.add_argument("--out")
     p.add_argument("--no-incidents", action="store_true"); p.set_defaults(fn=cmd_video)
+    p = sub.add_parser("benchmark"); p.add_argument("--seconds", type=float, default=6.0)
+    p.add_argument("--modes", nargs="*"); p.set_defaults(fn=cmd_benchmark)
     a = ap.parse_args()
     a.fn(a)
 
